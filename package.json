@@ -1,0 +1,16 @@
+{
+  "name": "pa-voice",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Full-duplex voice with delegation for personal agents.",
+  "license": "MIT",
+  "engines": { "node": ">=24.9.0" },
+  "workspaces": ["packages/core", "packages/providers", "packages/transport-ws", "packages/dsh"],
+  "scripts": {
+    "test": "node --test packages/*/test/*.test.ts",
+    "typecheck": "tsc -p .",
+    "demo": "node packages/transport-ws/bin/demo.ts"
+  },
+  "devDependencies": { "@types/node": "^24.0.0", "@types/ws": "^8.18.0", "typescript": "^5.9.0" }
+}

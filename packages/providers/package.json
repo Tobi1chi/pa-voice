@@ -1,0 +1,1 @@
+{ "name": "@pa-voice/providers", "version": "0.1.0", "license": "MIT", "type": "module", "engines": { "node": ">=24.9.0" }, "exports": { "./fake": "./src/fake.ts", "./seeduplex": "./src/seeduplex.ts" }, "dependencies": { "@pa-voice/core": "0.1.0", "ws": "^8.18.0" } }

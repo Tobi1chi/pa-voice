@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>PA 语音</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">PA <span>语音</span></div>
+    <div id="connection" class="connection" role="status">待连接</div>
+  </header>
+
+  <main class="layout">
+    <section class="call" aria-label="语音通话">
+      <div class="stage">
+        <div class="orb-field" id="orb" data-mode="idle" aria-hidden="true">
+          <div class="orbit"></div>
+          <div class="orb"></div>
+          <div class="orbit orbit-inner"></div>
+        </div>
+        <div class="voice-state" id="voice-state" role="status">准备通话</div>
+        <p class="notice" id="notice" role="status"></p>
+      </div>
+
+      <section class="captions" aria-label="实时字幕">
+        <section class="caption-column" aria-labelledby="user-title">
+          <h2 id="user-title"><span class="caption-dot user-dot"></span>你</h2>
+          <div id="user-captions" class="caption-log" aria-live="polite" aria-relevant="additions text">
+            <p class="placeholder">你的话会出现在这里</p>
+          </div>
+        </section>
+        <section class="caption-column" aria-labelledby="assistant-title">
+          <h2 id="assistant-title"><span class="caption-dot assistant-dot"></span>PA</h2>
+          <div id="assistant-captions" class="caption-log" aria-live="polite" aria-relevant="additions text">
+            <p class="placeholder">等 PA 开口</p>
+          </div>
+        </section>
+      </section>
+    </section>
+
+    <details class="task-sheet" id="tasks">
+      <summary><span>任务 <span id="task-count"></span></span></summary>
+      <div class="task-content">
+        <h2>任务 <span id="desktop-task-count"></span></h2>
+        <p class="empty-tasks" id="empty-tasks">交办的事会显示在这里。</p>
+        <div class="task-list" id="task-list" aria-live="polite"></div>
+      </div>
+    </details>
+  </main>
+
+  <footer class="controls">
+    <div class="call-buttons">
+      <button class="primary" id="start" type="button">开始</button>
+      <button id="mute" type="button" aria-pressed="false" aria-keyshortcuts="Space" disabled>静音</button>
+      <button id="stop" type="button" aria-keyshortcuts="Escape" disabled>停</button>
+      <button class="hangup" id="hangup" type="button" disabled>挂断</button>
+      <button id="demo" type="button" aria-keyshortcuts="T" hidden disabled>假装说话 1 秒</button>
+    </div>
+    <form class="text-form" id="text-form">
+      <input id="text" type="text" aria-label="给 PA 发文字" placeholder="打字…" maxlength="2000" autocomplete="off" disabled>
+      <button id="send" type="submit" disabled>发送</button>
+    </form>
+  </footer>
+</body>
+</html>
