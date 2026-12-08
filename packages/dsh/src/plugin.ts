@@ -7,8 +7,13 @@ import { SessionId } from "@deepseek-ai/dsh-session";
 import Schema from "@deepseek-ai/schemastery";
 import { createCallManager, defaultConfig, openVoiceStore } from "@pa-voice/core";
 import type { DeliveryResult, PaContextSource, UserDelivery, VoiceProvider } from "@pa-voice/core";
+import { createElevenLabsAgentProvider } from "@pa-voice/providers/elevenlabs";
 import { createFakeProvider } from "@pa-voice/providers/fake";
+import { createHotwordTool, HotwordStore } from "@pa-voice/providers/hotwords";
+import { createQwenElevenLabsProvider } from "@pa-voice/providers/qwen-elevenlabs";
+import { createProviderRegistry, type VoiceProviderRegistry } from "@pa-voice/providers/registry";
 import { createSeeduplexProvider } from "@pa-voice/providers/seeduplex";
+import { createToolRegistry, loadToolSpecsFromFile, type VoiceTool } from "@pa-voice/providers/tools";
 import { createWsTransport, loadOrCreateTokenIn } from "@pa-voice/transport-ws";
 import { createAgentmsgDelegator, isVoiceHandoff } from "./agentmsg-delegator.ts";
 import type { PaAgentmsg } from "./agentmsg-types.ts";
@@ -20,6 +25,7 @@ export const inject = [];
 export interface PaVoice {
   readonly active: boolean;
   readonly url: string | undefined;
+  readonly providers: VoiceProviderRegistry;
   deliver(delivery: UserDelivery): Promise<DeliveryResult>;
 }
 
@@ -51,7 +57,7 @@ const timing = Schema.object({
 });
 
 export const Config = Schema.object({
-  provider: Schema.union(["fake", "seeduplex"]).default("fake"),
+  provider: Schema.string().default("fake"),
   host: Schema.string().default("127.0.0.1"),
   port: Schema.natural().max(65_535).default(8787),
   dataDir: Schema.string().default(defaultDataDir()),
@@ -65,31 +71,121 @@ export const Config = Schema.object({
 
 export type Config = ReturnType<typeof Config>;
 
-function loadSeeduplex(directory: string, warn: (message: string) => void): { apiKey: string; voice?: string } | undefined {
+function readPrivateConfigJson(directory: string, label: string, warn: (message: string) => void): Record<string, unknown> | undefined {
   const path = join(directory, "config.json");
   let fd: number;
   try {
     fd = openSync(path, "r");
   } catch {
-    warn(`豆包语音未启动。请创建 ${path}（权限 0600），并填写 seeduplex.apiKey。`);
+    warn(`${label}未启动。请创建 ${path}（权限 0600）。`);
     return;
   }
   try {
     if ((fstatSync(fd).mode & 0o777) !== 0o600) {
-      warn(`豆包语音未启动。请把 ${path} 的权限设为 0600。`);
+      warn(`${label}未启动。请把 ${path} 的权限设为 0600。`);
       return;
     }
-    const config = JSON.parse(readFileSync(fd, "utf8")) as { seeduplex?: { apiKey?: unknown; voice?: unknown } } | null;
-    const apiKey = config?.seeduplex?.apiKey;
-    const voice = config?.seeduplex?.voice;
-    if (typeof apiKey === "string" && apiKey.trim()) {
-      return { apiKey: apiKey.trim(), voice: typeof voice === "string" ? voice : undefined };
-    }
-    warn(`豆包语音未启动。${path} 需要填写 seeduplex.apiKey。`);
+    const parsed = JSON.parse(readFileSync(fd, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : undefined;
   } catch {
-    warn(`豆包语音未启动。无法读取 ${path} 中的配置。`);
+    warn(`${label}未启动。无法读取 ${path} 中的配置。`);
   } finally {
     closeSync(fd);
+  }
+}
+
+function loadSeeduplex(directory: string, warn: (message: string) => void): { apiKey: string; voice?: string } | undefined {
+  const config = readPrivateConfigJson(directory, "豆包语音", warn) as { seeduplex?: { apiKey?: unknown; voice?: unknown } } | undefined;
+  if (!config) return;
+  const apiKey = config.seeduplex?.apiKey;
+  const voice = config.seeduplex?.voice;
+  if (typeof apiKey === "string" && apiKey.trim()) {
+    return { apiKey: apiKey.trim(), voice: typeof voice === "string" ? voice : undefined };
+  }
+  warn(`豆包语音未启动。${join(directory, "config.json")} 需要填写 seeduplex.apiKey。`);
+}
+
+function loadElevenLabs(directory: string, warn: (message: string) => void): {
+  agentId: string;
+  apiKey?: string;
+  voiceId?: string;
+  overrideConfig?: boolean;
+} | undefined {
+  const config = readPrivateConfigJson(directory, "ElevenLabs 语音", warn) as {
+    elevenlabs?: { agentId?: unknown; apiKey?: unknown; voiceId?: unknown; overrideConfig?: unknown };
+  } | undefined;
+  if (!config) return;
+  const agentId = config.elevenlabs?.agentId;
+  if (typeof agentId !== "string" || !agentId.trim()) {
+    warn(`ElevenLabs 语音未启动。${join(directory, "config.json")} 需要填写 elevenlabs.agentId。`);
+    return;
+  }
+  const apiKey = config.elevenlabs?.apiKey;
+  const voiceId = config.elevenlabs?.voiceId;
+  const overrideConfig = config.elevenlabs?.overrideConfig;
+  return {
+    agentId: agentId.trim(),
+    apiKey: typeof apiKey === "string" && apiKey.trim() ? apiKey.trim() : undefined,
+    voiceId: typeof voiceId === "string" && voiceId.trim() ? voiceId.trim() : undefined,
+    overrideConfig: typeof overrideConfig === "boolean" ? overrideConfig : undefined,
+  };
+}
+
+function loadQwenElevenLabs(directory: string, warn: (message: string) => void): {
+  llmApiKey: string;
+  llmBaseUrl?: string;
+  llmModel?: string;
+  funasrUrl: string;
+  elevenlabsApiKey: string;
+  elevenlabsVoiceId: string;
+  elevenlabsModelId?: string;
+  elevenlabsBaseUrl?: string;
+} | undefined {
+  const config = readPrivateConfigJson(directory, "Qwen+ElevenLabs 语音", warn) as {
+    qwenElevenlabs?: {
+      llmApiKey?: unknown;
+      llmBaseUrl?: unknown;
+      llmModel?: unknown;
+      funasrUrl?: unknown;
+      elevenlabsApiKey?: unknown;
+      elevenlabsVoiceId?: unknown;
+      elevenlabsModelId?: unknown;
+      elevenlabsBaseUrl?: unknown;
+    };
+  } | undefined;
+  if (!config) return;
+  const section = config.qwenElevenlabs;
+  const llmApiKey = typeof section?.llmApiKey === "string" ? section.llmApiKey.trim() : "";
+  const funasrUrl = typeof section?.funasrUrl === "string" ? section.funasrUrl.trim() : "";
+  const elevenlabsApiKey = typeof section?.elevenlabsApiKey === "string" ? section.elevenlabsApiKey.trim() : "";
+  const elevenlabsVoiceId = typeof section?.elevenlabsVoiceId === "string" ? section.elevenlabsVoiceId.trim() : "";
+  if (!llmApiKey || !funasrUrl || !elevenlabsApiKey || !elevenlabsVoiceId) {
+    warn(`Qwen+ElevenLabs 语音未启动。${join(directory, "config.json")} 需要填写 qwenElevenlabs.llmApiKey、funasrUrl、elevenlabsApiKey 和 elevenlabsVoiceId。`);
+    return;
+  }
+  return {
+    llmApiKey,
+    llmBaseUrl: typeof section?.llmBaseUrl === "string" && section.llmBaseUrl.trim() ? section.llmBaseUrl.trim() : undefined,
+    llmModel: typeof section?.llmModel === "string" && section.llmModel.trim() ? section.llmModel.trim() : undefined,
+    funasrUrl,
+    elevenlabsApiKey,
+    elevenlabsVoiceId,
+    elevenlabsModelId: typeof section?.elevenlabsModelId === "string" && section.elevenlabsModelId.trim() ? section.elevenlabsModelId.trim() : undefined,
+    elevenlabsBaseUrl: typeof section?.elevenlabsBaseUrl === "string" && section.elevenlabsBaseUrl.trim() ? section.elevenlabsBaseUrl.trim() : undefined,
+  };
+}
+
+function loadOptionalTools(directory: string, warn: (message: string) => void): VoiceTool[] {
+  const path = join(directory, "tools.json");
+  try {
+    return loadToolSpecsFromFile(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+    const message = error instanceof Error ? error.message : String(error);
+    warn(`未能加载 DIY 工具配置 ${path}：${message}`);
+    return [];
   }
 }
 
@@ -144,9 +240,40 @@ export function apply(ctx: Context, config: Config): void {
     },
   };
 
+  const hotwordStore = new HotwordStore(join(dataDir, "hotwords.json"));
+  const providers = createProviderRegistry({
+    fake: () => createFakeProvider(),
+    seeduplex: () => {
+      const secrets = loadSeeduplex(dataDir, (message) => log("warn", message));
+      if (!secrets) throw new Error("seeduplex-unconfigured");
+      apiKey = secrets.apiKey;
+      return createSeeduplexProvider(secrets);
+    },
+    elevenlabs: () => {
+      const secrets = loadElevenLabs(dataDir, (message) => log("warn", message));
+      if (!secrets) throw new Error("elevenlabs-unconfigured");
+      apiKey = secrets.apiKey;
+      const diyTools = loadOptionalTools(dataDir, (message) => log("warn", message));
+      const tools = createToolRegistry([...diyTools, createHotwordTool({ store: hotwordStore })]);
+      return createElevenLabsAgentProvider({ ...secrets, tools });
+    },
+    "qwen-elevenlabs": () => {
+      const secrets = loadQwenElevenLabs(dataDir, (message) => log("warn", message));
+      if (!secrets) throw new Error("qwen-elevenlabs-unconfigured");
+      apiKey = secrets.llmApiKey;
+      const diyTools = loadOptionalTools(dataDir, (message) => log("warn", message));
+      const tools = createToolRegistry([
+        ...diyTools,
+        createHotwordTool({ store: hotwordStore, funasrUrl: secrets.funasrUrl }),
+      ]);
+      return createQwenElevenLabsProvider({ ...secrets, hotwords: hotwordStore, tools });
+    },
+  });
+
   const voice: PaVoice = {
     get active() { return Boolean(manager?.current); },
     get url() { return url; },
+    providers,
     async deliver(delivery) {
       const call = manager?.current;
       if (!call) return { delivered: false, reason: "no-call" };
@@ -169,12 +296,20 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.effect(async () => {
     let provider: VoiceProvider | undefined;
-    if (config.provider === "fake") provider = createFakeProvider();
-    else {
-      const secrets = loadSeeduplex(dataDir, (message) => log("warn", message));
-      if (secrets) {
-        apiKey = secrets.apiKey;
-        provider = createSeeduplexProvider(secrets);
+    if (!providers.has(config.provider)) {
+      log("warn", `未注册的语音 Provider：${config.provider}（已注册：${providers.list().join(", ")}）`);
+    } else {
+      try {
+        const diyTools = loadOptionalTools(dataDir, (message) => log("warn", message));
+        provider = providers.create(config.provider, {
+          config: config as unknown as Record<string, unknown>,
+          tools: createToolRegistry([...diyTools, createHotwordTool({ store: hotwordStore })]),
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (!msg.endsWith("-unconfigured")) {
+          log("warn", `初始化语音 Provider (${config.provider}) 失败：${msg}`);
+        }
       }
     }
 

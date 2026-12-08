@@ -1,0 +1,126 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import type { VoiceTool } from "./tools.ts";
+
+function normalizeWords(words: Iterable<string>): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of words) {
+    const word = typeof item === "string" ? item.trim() : "";
+    if (!word || seen.has(word)) continue;
+    seen.add(word);
+    result.push(word);
+  }
+  return result;
+}
+
+export class HotwordStore {
+  readonly filePath: string;
+
+  constructor(filePath: string) {
+    this.filePath = filePath;
+  }
+
+  list(): string[] {
+    try {
+      const raw = readFileSync(this.filePath, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        return normalizeWords(parsed.filter((item): item is string => typeof item === "string"));
+      }
+      if (parsed && typeof parsed === "object" && Array.isArray((parsed as { hotwords?: unknown }).hotwords)) {
+        return normalizeWords(
+          (parsed as { hotwords: unknown[] }).hotwords.filter((item): item is string => typeof item === "string"),
+        );
+      }
+      return [];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return [];
+      }
+      throw error;
+    }
+  }
+
+  set(words: string[]): string[] {
+    const normalized = normalizeWords(words);
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    writeFileSync(this.filePath, `${JSON.stringify(normalized, null, 2)}\n`, "utf8");
+    return normalized;
+  }
+
+  add(word: string): string[] {
+    const trimmed = word.trim();
+    const current = this.list();
+    if (!trimmed) return current;
+    if (current.includes(trimmed)) return current;
+    return this.set([...current, trimmed]);
+  }
+
+  remove(word: string): string[] {
+    const trimmed = word.trim();
+    const current = this.list();
+    if (!trimmed) return current;
+    const next = current.filter((item) => item !== trimmed);
+    if (next.length === current.length) return current;
+    return this.set(next);
+  }
+}
+
+export interface HotwordToolOptions {
+  store: HotwordStore;
+  funasrUrl?: string;
+  fetchImpl?: typeof fetch;
+  onUpdated?: (words: string[], action: "add" | "remove", word: string) => void | Promise<void>;
+}
+
+export function createHotwordTool(options: HotwordToolOptions): VoiceTool {
+  const { store, funasrUrl, fetchImpl = fetch, onUpdated } = options;
+
+  return {
+    name: "update_asr_hotword",
+    description: "当用户要求记住某个专有名词、人名、术语以便语音识别更准确，或要求移除某个热词时调用。",
+    timeoutMs: 3000,
+    parameters: {
+      type: "object",
+      properties: {
+        word: { type: "string", description: "需要添加或移除的词汇或专有名词" },
+        action: { type: "string", enum: ["add", "remove"], description: "操作类型：add 添加，remove 移除" },
+      },
+      required: ["word", "action"],
+    },
+    async run(args, ctx) {
+      const rawWord = typeof args.word === "string" ? args.word.trim() : "";
+      const action = args.action === "remove" ? "remove" : args.action === "add" ? "add" : undefined;
+      if (!rawWord) {
+        throw new Error("缺少有效的热词 word 参数");
+      }
+      if (!action) {
+        throw new Error("action 必须是 add 或 remove");
+      }
+
+      const words = action === "add" ? store.add(rawWord) : store.remove(rawWord);
+
+      if (funasrUrl) {
+        const endpoint = `${funasrUrl.replace(/\/+$/, "")}/hotwords`;
+        const response = await fetchImpl(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ hotwords: words }),
+          signal: ctx.signal,
+        });
+        if (!response.ok) {
+          throw new Error(`FunASR 热词更新失败（HTTP ${response.status}）`);
+        }
+      }
+
+      if (onUpdated) {
+        await onUpdated(words, action, rawWord);
+      }
+
+      return action === "add"
+        ? `已经把「${rawWord}」加进语音识别热词了，后面会听得更准。`
+        : `已经把「${rawWord}」从语音识别热词里移除了。`;
+    },
+  };
+}
