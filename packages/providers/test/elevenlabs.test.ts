@@ -99,7 +99,15 @@ test("ElevenLabs provider handles handshake, audio streaming, injects, delegatio
     agentId: "agent_test_123",
     apiKey: "sk_test",
     voiceId: "voice_test_abc",
+    overrideConfig: true,
     tools: registry,
+    fetchImpl: async (url, init) => {
+      assert.equal(String(url), "https://api.elevenlabs.io/v1/convai/conversation/get-signed-url?agent_id=agent_test_123");
+      assert.equal(new Headers(init?.headers).get("xi-api-key"), "sk_test");
+      return Response.json({
+        signed_url: "wss://api.elevenlabs.io/v1/convai/conversation?agent_id=agent_test_123&token=fixture",
+      });
+    },
     WebSocketImpl: MockWebSocket as unknown as typeof WebSocket,
     now: () => 123456,
   });
@@ -111,9 +119,12 @@ test("ElevenLabs provider handles handshake, audio streaming, injects, delegatio
     onEvent: (event) => events.push(event),
   });
 
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(MockWebSocket.instances.length, 1);
   const ws = MockWebSocket.instances[0];
   assert.match(ws.url, /agent_id=agent_test_123/);
+  assert.equal(new URL(ws.url).searchParams.get("token"), "fixture");
+  assert.equal(ws.options, undefined);
 
   ws.open();
   assert.equal(ws.sent[0].type, "conversation_initiation_client_data");

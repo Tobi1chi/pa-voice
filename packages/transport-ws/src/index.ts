@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
-import type { AudioTransport } from "@pa-voice/core";
+import type { AudioTransport, PeerHello } from "@pa-voice/core";
 import { acceptPeer } from "./peer.ts";
 
 export { decodeDownlink, encodeDownlink, protocolVersion } from "./protocol.ts";
@@ -106,6 +106,7 @@ export function createWsTransport(options: {
   webRoot?: string;
   helloTimeoutMs?: number;
   allowedOrigins?: string[];
+  authorize?: (token: string, hello: PeerHello) => PeerHello | undefined;
 } = {}): AudioTransport {
   const { host = "127.0.0.1", port = 0, webRoot = defaultWebRoot, helloTimeoutMs = 5_000, allowedOrigins = [] } = options;
   let server: Server | undefined;
@@ -130,7 +131,7 @@ export function createWsTransport(options: {
           socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", () => socket.destroy());
           return;
         }
-        websocket.handleUpgrade(request, socket, head, (ws) => acceptPeer(ws, token, helloTimeoutMs, onPeer));
+        websocket.handleUpgrade(request, socket, head, (ws) => acceptPeer(ws, token, helloTimeoutMs, onPeer, options.authorize));
       });
       starting = new Promise<void>((ready, reject) => {
         http.once("error", reject);

@@ -9,10 +9,109 @@ import type {
 } from "@pa-voice/core";
 import type { HotwordStore } from "./hotwords.ts";
 import type { ToolRegistry } from "./tools.ts";
+import { EnergyVad, type VadOptions } from "./vad.ts";
 
 const DEFAULT_PLACEHOLDER = "已经交给后面去办了。先别猜结果，可以继续聊，办好了会告诉你。";
 const MAX_TOOL_ROUNDS = 6;
-const SENTENCE_SPLIT_RE = /^(.*?[。！？；.!?\n]+)(.*)$/s;
+/** 交给后台就算办完的工具：调完不必再问一轮 LLM。 */
+const ASYNC_TOOLS = new Set(["delegate_to_pa", "cancel_task"]);
+export const DEFAULT_DELEGATION_ACK = "好，我去看看，稍等一下。";
+export const DEFAULT_CANCEL_ACK = "好，那这件事先不办了。";
+export const DEFAULT_LLM_MODEL = "gpt-6.1-terra";
+export const DEFAULT_LLM_BASE_URL = "https://api.openai.com/v1/chat/completions";
+export const DEFAULT_TTS_MODEL = "eleven_v4";
+
+/**
+ * 回复会直接送进 TTS。官方 Agent 的 text_normalisation_type 是 "system_prompt"，
+ * 也就是靠提示词让 LLM 写出“能直接念”的文字；自建流程要自己补上这段。
+ */
+export const VOICE_OUTPUT_RULES = [
+  "【语音输出要求】你说的每个字都会被直接合成语音念出来，所以：",
+  "- 只写要说出口的口语，不用 Markdown、标题、列表、加粗、代码块。",
+  "- 不写表情符号、颜文字、波浪号，也不写括号或星号里的动作、神态、旁白描写。",
+  "- 数字、日期、时间、温度、百分比、单位和符号写成中文读法，比如“46.5℃”写成“四十六点五度”，“10:30”写成“十点半”，“30%”写成“百分之三十”。",
+  "- 网址、文件路径、代码和长串编号不要念出来，用一句话概括。",
+  "- 想停顿就用逗号、句号或省略号。",
+].join("\n");
+
+export function isDialogueModel(modelId: string): boolean {
+  return /^eleven_v[34]/.test(modelId);
+}
+
+const HARD_BOUNDARY = new Set(["。", "！", "？", "；", "!", "?", "\n"]);
+const TRAILING_CLOSERS = new Set(["”", "’", "」", "』", "）", ")", "\"", "'", "】", "》"]);
+
+/**
+ * 找第一个可以切句的位置（返回切点之后的下标），没有就返回 -1。
+ * 半角句点只在后面跟空白时才切，避免把“46.5”“v2.5”拆成两段；
+ * 流式时缓冲区末尾的句点先不切，等下一个字到了再判断。
+ */
+export function findSentenceEnd(text: string, final = false): number {
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    let boundary = HARD_BOUNDARY.has(ch);
+    if (!boundary && ch === "…") boundary = true;
+    if (!boundary && ch === ".") {
+      const next = text[i + 1];
+      if (next === undefined) boundary = final;
+      else boundary = /\s/.test(next);
+    }
+    if (!boundary) continue;
+    let end = i + 1;
+    while (end < text.length && (HARD_BOUNDARY.has(text[end]) || text[end] === "…" || text[end] === "." || TRAILING_CLOSERS.has(text[end]))) {
+      end += 1;
+    }
+    if (end === text.length && !final && text[end - 1] === ".") return -1;
+    return end;
+  }
+  return -1;
+}
+
+/** 把 LLM 文字清理成适合朗读的样子：去 Markdown、表情、动作描写。转写仍保留原文。 */
+export function cleanForSpeech(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\[([^\]]+)\]\((?:https?:\/\/)?[^)]+\)/g, "$1")
+    .replace(/https?:\/\/\S+/g, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/\*[^*\n]{1,30}\*/g, "")
+    .replace(/[（(](?:笑|轻笑|微笑|叹气|小声|眨眼|歪头|点头|摇头|脸红|害羞)[^）)]{0,10}[）)]/g, "")
+    .replace(/^\s{0,3}(?:#{1,6}|[-*+]|>)\s+/gm, "")
+    .replace(/[*#>|]/g, "")
+    .replace(/[~～]+(?=[\p{L}\p{N}])/gu, "，")
+    .replace(/[~～]+/g, "")
+    .replace(/\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*/gu, "")
+    .replace(/[\uFE0F\u200D]/g, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
+/** 去掉标点、空白、大小写，只留字，用来比对。 */
+export function normalizeForMatch(text: string): string {
+  return cleanAsrText(text).toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+}
+
+/** “嗯”“对对对”“好的”这类附和：PA 说话时听到不打断。 */
+export function isBackchannel(normalized: string): boolean {
+  return /^(?:嗯|恩|唔|啊|哦|噢|喔|呃|欸|诶|哎|对|好|是|行|哈|呵|嘿|嗯哼|没错|好的|是的|对的|可以|好吧)+$/u.test(normalized);
+}
+
+/** 识别出来的字大部分是 PA 刚说过的话：多半是扬声器回声。 */
+export function isEcho(normalized: string, assistantNormalized: string): boolean {
+  if (normalized.length < 3 || !assistantNormalized) return false;
+  if (assistantNormalized.includes(normalized)) return true;
+  let hits = 0;
+  for (let i = 0; i + 1 < normalized.length; i += 1) {
+    if (assistantNormalized.includes(normalized.slice(i, i + 2))) hits += 1;
+  }
+  return hits / (normalized.length - 1) >= 0.8;
+}
+
+function hasSpeakableText(text: string): boolean {
+  return /[\p{L}\p{N}]/u.test(text);
+}
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
@@ -55,6 +154,8 @@ export interface LlmAdapter {
 
 export interface TtsStream {
   sendText(segment: string): void;
+  /** 立刻合成已缓冲的文字（比如第一句、或要去调工具之前）。 */
+  flush?(): void;
   end(): void;
   waitDone(): Promise<void>;
   abort(): void;
@@ -74,24 +175,29 @@ export interface PipelineProviderOptions {
   asr: AsrAdapter;
   llm: LlmAdapter;
   tts: TtsAdapter;
+  outputRate?: 16000 | 24000;
   hotwords?: HotwordStore;
   tools?: ToolRegistry;
+  /** 委派给主 PA 时马上说的话，最好用人设的口吻写。 */
+  delegationAck?: string;
+  /** 取消后台事项时马上说的话。 */
+  cancelAck?: string;
+  /** 开口阈值下限（int16 RMS），实际阈值还会跟着背景噪声往上调。 */
   vadEnergyThreshold?: number;
+  /** 句尾静音多久收句。 */
   vadHangoverMs?: number;
+  /** 有声部分少于这个就不送识别。 */
   vadMinSpeechMs?: number;
+  /** 其余 VAD 细节，见 vad.ts。 */
+  vad?: VadOptions;
+  /**
+   * PA 在说话或在想的时候，听到声音先不打断，截一小段送识别，
+   * 认出真有内容才打断（默认开）。关掉就退回“一听到声音就打断”。
+   */
+  asrBargeIn?: boolean;
+  /** 攒够多少毫秒音频做一次打断前的识别（含句首预留），默认 700。 */
+  bargeInProbeMs?: number;
   now?: () => number;
-}
-
-function computeRms(pcm: Uint8Array): number {
-  const sampleCount = Math.floor(pcm.byteLength / 2);
-  if (sampleCount === 0) return 0;
-  const view = new DataView(pcm.buffer, pcm.byteOffset, sampleCount * 2);
-  let sumSq = 0;
-  for (let i = 0; i < sampleCount; i += 1) {
-    const sample = view.getInt16(i * 2, true);
-    sumSq += sample * sample;
-  }
-  return Math.sqrt(sumSq / sampleCount);
 }
 
 function buildToolDefinitions(tools?: ToolRegistry): OpenAIToolDefinition[] {
@@ -176,21 +282,34 @@ export function createFunAsrAdapter(options: {
         : typeof payload.transcript === "string"
           ? payload.transcript
           : "";
-      return text.trim();
+      return cleanAsrText(text);
     },
   };
+}
+
+/** FunASR 偶尔吐出 [noise]、<|zh|> 这类标记，不是用户说的话，去掉。 */
+export function cleanAsrText(text: string): string {
+  return text
+    .replace(/<\|[^|>]*\|>/g, "")
+    .replace(/\[(?:noise|laughter|music|unk|silence|breath|cough)\]/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
 }
 
 export function createOpenAiLlmAdapter(options: {
   apiKey: string;
   baseUrl?: string;
   model?: string;
+  reasoningEffort?: string;
   fetchImpl?: typeof fetch;
 }): LlmAdapter {
   const {
     apiKey,
-    baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-    model = "qwen-plus",
+    baseUrl = DEFAULT_LLM_BASE_URL,
+    model = DEFAULT_LLM_MODEL,
+    // gpt-5/6 系列在 /v1/chat/completions 里带 tools 时只接受 "none"，
+    // 不传或传 low/medium 都会 400（gpt-6.1-terra 实测）。语音也正好要最低延迟。
+    reasoningEffort = /^gpt-[56]/i.test(model) ? "none" : undefined,
     fetchImpl = fetch,
   } = options;
 
@@ -203,7 +322,13 @@ export function createOpenAiLlmAdapter(options: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${apiKey}`,
         },
-        body: JSON.stringify({ model, stream: true, messages, tools }),
+        body: JSON.stringify({
+          model,
+          stream: true,
+          messages,
+          tools,
+          ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+        }),
         signal,
       });
       if (!response.ok) {
@@ -286,33 +411,79 @@ export function createOpenAiLlmAdapter(options: {
   };
 }
 
+/**
+ * ElevenLabs 流式 TTS。
+ *
+ * - `eleven_v3*` / `eleven_v4*`（官方语音 Agent 用的就是 `eleven_v4`）只能走
+ *   text-to-dialogue WebSocket；旧的 text-to-speech stream-input 会直接拒绝。
+ * - `eleven_flash_v2_5` 等旧模型继续走 text-to-speech stream-input。
+ * - 默认值对齐官方 Agent：`eleven_v4`、`language_code=zh`、stability 0.38、similarity 0.8。
+ *   不给语言码时，克隆音色读中文容易带口音、声调发飘。
+ */
 export function createElevenLabsTtsAdapter(options: {
   apiKey: string;
   voiceId: string;
   modelId?: string;
+  languageCode?: string;
+  outputRate?: 16000 | 24000;
+  stability?: number;
+  similarityBoost?: number;
+  speed?: number;
   baseUrl?: string;
   connectTimeoutMs?: number;
+  keepAliveMs?: number;
   WebSocketImpl?: typeof WebSocket;
 }): TtsAdapter {
   const {
     apiKey,
     voiceId,
-    modelId = "eleven_flash_v2_5",
+    modelId = DEFAULT_TTS_MODEL,
+    languageCode = "zh",
+    outputRate = 24000,
+    stability = 0.38,
+    similarityBoost = 0.8,
+    speed,
     baseUrl = "wss://api.elevenlabs.io",
     connectTimeoutMs = 10_000,
+    keepAliveMs = 10_000,
     WebSocketImpl = WebSocket,
   } = options;
+  const dialogue = isDialogueModel(modelId);
+  // 旧端点只有 v2.5 系列认 language_code，其它模型带上会报错。
+  const sendLanguage = Boolean(languageCode) && (dialogue || /_v2_5$/.test(modelId));
 
   return {
     id: `elevenlabs-tts:${modelId}`,
     openStream({ signal, onAudio, onError }) {
-      const target = `${baseUrl.replace(/\/+$/, "")}/v1/text-to-speech/${encodeURIComponent(voiceId)}/stream-input?model_id=${encodeURIComponent(modelId)}&output_format=pcm_16000`;
+      const base = baseUrl.replace(/\/+$/, "");
+      const query = new URLSearchParams({ model_id: modelId, output_format: `pcm_${outputRate}` });
+      if (sendLanguage) query.set("language_code", languageCode);
+      const target = dialogue
+        ? `${base}/v1/text-to-dialogue/stream-input?${query}`
+        : `${base}/v1/text-to-speech/${encodeURIComponent(voiceId)}/stream-input?${query}`;
       const ws = new WebSocketImpl(target, { headers: { "xi-api-key": apiKey } });
 
       let isOpen = false;
       let finished = false;
+      let leftover: Buffer = Buffer.alloc(0);
+      let keepAliveTimer: NodeJS.Timeout | undefined;
+      const CHUNK_BYTES = 3840;
       const pendingPayloads: string[] = [];
       const done = Promise.withResolvers<void>();
+
+      const emitChunked = (chunk: Buffer, flushAll = false) => {
+        if (chunk.length > 0) leftover = Buffer.concat([leftover, chunk]);
+        let offset = 0;
+        for (; offset + CHUNK_BYTES <= leftover.length; offset += CHUNK_BYTES) {
+          onAudio(new Uint8Array(leftover.subarray(offset, offset + CHUNK_BYTES)));
+        }
+        leftover = leftover.subarray(offset);
+        if (flushAll && leftover.length >= 2) {
+          const evenLen = leftover.length - (leftover.length % 2);
+          if (evenLen > 0) onAudio(new Uint8Array(leftover.subarray(0, evenLen)));
+          leftover = Buffer.alloc(0);
+        }
+      };
 
       const timer = setTimeout(() => {
         if (!isOpen && !finished) {
@@ -323,10 +494,19 @@ export function createElevenLabsTtsAdapter(options: {
 
       function cleanup(): void {
         clearTimeout(timer);
+        clearInterval(keepAliveTimer);
+        keepAliveTimer = undefined;
         if (!finished) {
           finished = true;
           done.resolve();
         }
+      }
+
+      function send(message: Record<string, unknown>): void {
+        if (signal.aborted || finished) return;
+        const payload = JSON.stringify(message);
+        if (isOpen && ws.readyState === WebSocket.OPEN) ws.send(payload);
+        else pendingPayloads.push(payload);
       }
 
       const onAbort = () => {
@@ -343,33 +523,65 @@ export function createElevenLabsTtsAdapter(options: {
         }
         isOpen = true;
         clearTimeout(timer);
-        ws.send(JSON.stringify({
-          text: " ",
-          voice_settings: { stability: 0.5, similarity_boost: 0.75 },
-          xi_api_key: apiKey,
-        }));
+        if (dialogue) {
+          ws.send(JSON.stringify({
+            voices: [voiceId],
+            voice_settings: { stability, similarity: similarityBoost },
+            xi_api_key: apiKey,
+          }));
+        } else {
+          ws.send(JSON.stringify({
+            text: " ",
+            voice_settings: {
+              stability,
+              similarity_boost: similarityBoost,
+              ...(speed === undefined ? {} : { speed }),
+            },
+            xi_api_key: apiKey,
+          }));
+        }
         for (const payload of pendingPayloads.splice(0)) {
           ws.send(payload);
         }
+        // 工具调用、多轮 LLM 期间可能好几秒不发字，服务端 20 秒没消息就断。
+        keepAliveTimer = setInterval(() => {
+          if (finished || ws.readyState !== WebSocket.OPEN) return;
+          ws.send(JSON.stringify(dialogue ? { keep_alive: true } : { text: " " }));
+        }, keepAliveMs);
+        keepAliveTimer.unref?.();
       });
 
       ws.on("message", (rawData) => {
         if (signal.aborted || finished) return;
+        let payload: { audio?: unknown; isFinal?: unknown; is_final?: unknown; error?: unknown; message?: unknown };
         try {
-          const payload = JSON.parse(typeof rawData === "string" ? rawData : rawData.toString("utf8")) as {
-            audio?: unknown;
-            isFinal?: unknown;
-          };
-          if (typeof payload.audio === "string" && payload.audio.length > 0) {
-            onAudio(new Uint8Array(Buffer.from(payload.audio, "base64")));
-          }
-          if (payload.isFinal === true) {
-            cleanup();
-            ws.close();
-          }
+          payload = JSON.parse(typeof rawData === "string" ? rawData : rawData.toString("utf8")) as typeof payload;
         } catch {
-          // Ignore malformed TTS frames.
+          return;
         }
+        if (typeof payload.error === "string" && payload.error) {
+          onError(typeof payload.message === "string" && payload.message ? payload.message : payload.error);
+        }
+        if (typeof payload.audio === "string" && payload.audio.length > 0) {
+          emitChunked(Buffer.from(payload.audio, "base64"), false);
+        }
+        if (payload.isFinal === true || payload.is_final === true) {
+          emitChunked(Buffer.alloc(0), true);
+          cleanup();
+          ws.close();
+        }
+      });
+
+      ws.on("unexpected-response", (_request, response) => {
+        let body = "";
+        response.on("data", (chunk: Buffer) => { body += chunk.toString("utf8"); });
+        response.on("end", () => {
+          if (!signal.aborted && !finished) {
+            onError(`ElevenLabs TTS 连接被拒（HTTP ${response.statusCode}）：${body.slice(0, 200)}`);
+          }
+          ws.terminate();
+          cleanup();
+        });
       });
 
       ws.on("error", (err) => {
@@ -379,21 +591,26 @@ export function createElevenLabsTtsAdapter(options: {
 
       ws.on("close", () => {
         signal.removeEventListener("abort", onAbort);
+        if (!signal.aborted) emitChunked(Buffer.alloc(0), true);
         cleanup();
       });
 
       return {
         sendText(segment) {
-          if (!segment || signal.aborted || finished) return;
-          const payload = JSON.stringify({ text: `${segment} `, try_trigger_generation: true });
-          if (isOpen && ws.readyState === WebSocket.OPEN) ws.send(payload);
-          else pendingPayloads.push(payload);
+          if (!segment) return;
+          if (dialogue) {
+            // 中文句子直接拼接；英文结尾补个空格，避免和下一句粘连。
+            const text = /[\x21-\x7e]$/.test(segment) ? `${segment} ` : segment;
+            send({ inputs: [{ text, voice_id: voiceId }] });
+          } else {
+            send({ text: `${segment} `, try_trigger_generation: true });
+          }
+        },
+        flush() {
+          send(dialogue ? { flush: true } : { text: " ", flush: true });
         },
         end() {
-          if (signal.aborted || finished) return;
-          const payload = JSON.stringify({ text: "" });
-          if (isOpen && ws.readyState === WebSocket.OPEN) ws.send(payload);
-          else pendingPayloads.push(payload);
+          send(dialogue ? { close_socket: true } : { text: "" });
         },
         waitDone: () => done.promise,
         abort() {
@@ -411,11 +628,17 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
     asr,
     llm,
     tts,
+    outputRate = 24000,
     hotwords,
     tools,
-    vadEnergyThreshold = 450,
-    vadHangoverMs = 450,
-    vadMinSpeechMs = 100,
+    delegationAck = DEFAULT_DELEGATION_ACK,
+    cancelAck = DEFAULT_CANCEL_ACK,
+    vadEnergyThreshold,
+    vadHangoverMs,
+    vadMinSpeechMs,
+    vad: vadOptions,
+    asrBargeIn = true,
+    bargeInProbeMs = 700,
     now = () => Date.now(),
   } = options;
 
@@ -429,7 +652,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
       silentContext: true,
       resume: "seed",
       inputRate: 16000,
-      outputRate: 16000,
+      outputRate,
     },
     async connect(connectOptions: VoiceConnectOptions): Promise<VoiceProviderSession> {
       const { instructions, history, onEvent, signal } = connectOptions;
@@ -438,10 +661,22 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
 
       let requested = false;
       let muted = false;
-      let inSpeech = false;
+      const vad = new EnergyVad({
+        // 有 ASR 二次确认时，短口令也交给识别。只靠能量时仍使用较长的开口门槛。
+        bargeInStartMs: asrBargeIn ? (vadOptions?.startMs ?? 100) : undefined,
+        ...vadOptions,
+        ...(vadEnergyThreshold === undefined ? {} : { minStartRms: vadEnergyThreshold }),
+        ...(vadHangoverMs === undefined ? {} : { hangoverMs: vadHangoverMs }),
+        ...(vadMinSpeechMs === undefined ? {} : { minSpeechMs: vadMinSpeechMs }),
+      });
       let speechStartMs = 0;
-      let lastVoiceMs = 0;
-      let speechChunks: Buffer[] = [];
+      /** 当前这句话：gated 表示开口时 PA 正忙，要等识别结果才决定打不打断。 */
+      let utterance: { id: number; gated: boolean; confirmed: boolean; probing: boolean; probes: number; startMs: number } | undefined;
+      let utteranceSeq = 0;
+      /** PA 最近说过的话，用来认出“麦克风收进了 PA 自己的回声”。 */
+      let pastAssistantText = "";
+      // 估计 PA 的声音在用户那边播到什么时候（TTS 比实时快，音频会在浏览器里排队）。
+      let playbackUntilMs = 0;
       let turnCounter = 0;
 
       let activeAbort: AbortController | undefined;
@@ -457,7 +692,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
       const injectedNotes: string[] = [];
 
       function buildSystemPrompt(): string {
-        const parts = [instructions];
+        const parts = [instructions, VOICE_OUTPUT_RULES];
         const words = hotwords?.list() ?? [];
         if (words.length > 0) parts.push(`【当前语音识别热词】${words.join("、")}`);
         if (injectedNotes.length > 0) parts.push(`【最新上下文补充】\n${injectedNotes.join("\n")}`);
@@ -476,6 +711,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         if (!activeOutputId) return;
         const outputId = activeOutputId;
         activeOutputId = undefined;
+        pastAssistantText = `${pastAssistantText}${activeOutputText}`.slice(-300);
         activeOutputText = "";
         onEvent({ type: "assistant.output.done", outputId, interrupted });
       }
@@ -517,50 +753,84 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
           { role: "user", content: userPrompt },
         ];
 
-        let ttsStream: TtsStream | undefined;
         let sentenceBuffer = "";
+        let spokenSegments = 0;
+        let roundHadSpeech = false;
+        let ttsUsed = false;
+        let ttsEnded = false;
+        let turnOutputId: string | undefined;
         const toolDefs = buildToolDefinitions(tools);
 
-        const openStreamForOutput = (outputId: string) => {
-          if (ttsStream) return ttsStream;
-          ttsStream = tts.openStream({
-            signal: turnSignal,
-            onAudio: (pcm) => {
-              if (!turnSignal.aborted && !requested) {
-                onEvent({ type: "assistant.audio", outputId, pcm });
-              }
-            },
-            onError: (message) => {
-              if (!turnSignal.aborted && !requested) {
-                onEvent({ type: "error", code: "tts_ws_error", message, fatal: false });
-              }
-            },
-          });
-          activeTtsStream = ttsStream;
-          return ttsStream;
+        // 一开轮就把 TTS 连上：连接、鉴权和 LLM 思考同时进行，第一句字到了直接合成。
+        // 这一轮如果最后没说话，finally 里会把它关掉。
+        const ttsStream = tts.openStream({
+          signal: turnSignal,
+          onAudio: (pcm) => {
+            if (!turnSignal.aborted && !requested && turnOutputId) {
+              const t = now();
+              playbackUntilMs = Math.max(playbackUntilMs, t) + pcm.byteLength / (2 * outputRate / 1000);
+              onEvent({ type: "assistant.audio", outputId: turnOutputId, pcm });
+            }
+          },
+          onError: (message) => {
+            if (!turnSignal.aborted && !requested) {
+              onEvent({ type: "error", code: "tts_ws_error", message, fatal: false });
+            }
+          },
+        });
+        activeTtsStream = ttsStream;
+
+        const speak = (raw: string) => {
+          const segment = cleanForSpeech(raw);
+          if (!segment || !hasSpeakableText(segment)) return;
+          turnOutputId = ensureOutputStarted(injectId);
+          ttsStream.sendText(segment);
+          ttsUsed = true;
+          roundHadSpeech = true;
+          spokenSegments += 1;
+          // 第一句马上出声，后面的交给服务端按自己的节奏攒句，语调更连贯。
+          if (spokenSegments === 1) ttsStream.flush?.();
+        };
+
+        /** 不经过 LLM 的固定说法（比如委派时的应答）：字幕和语音一起出。 */
+        const speakCanned = (text: string) => {
+          turnOutputId = ensureOutputStarted(injectId);
+          activeOutputText += text;
+          onEvent({ type: "assistant.transcript", outputId: turnOutputId, text: activeOutputText });
+          speak(text);
         };
 
         const flushSentences = (forceAll: boolean) => {
           while (sentenceBuffer.length > 0) {
-            const match = SENTENCE_SPLIT_RE.exec(sentenceBuffer);
-            if (match) {
-              const segment = match[1].trim();
-              sentenceBuffer = match[2];
-              if (segment) {
-                const outputId = ensureOutputStarted(injectId);
-                openStreamForOutput(outputId).sendText(segment);
-              }
+            const end = findSentenceEnd(sentenceBuffer, forceAll);
+            if (end > 0) {
+              const segment = sentenceBuffer.slice(0, end);
+              sentenceBuffer = sentenceBuffer.slice(end);
+              speak(segment);
               continue;
             }
             if (forceAll) {
-              const tail = sentenceBuffer.trim();
+              const tail = sentenceBuffer;
               sentenceBuffer = "";
-              if (tail) {
-                const outputId = ensureOutputStarted(injectId);
-                openStreamForOutput(outputId).sendText(tail);
-              }
+              speak(tail);
             }
             break;
+          }
+        };
+
+        const completeTurn = async () => {
+          flushSentences(true);
+          if (ttsUsed) {
+            ttsEnded = true;
+            ttsStream.end();
+            await ttsStream.waitDone();
+          }
+          if (!turnSignal.aborted && !requested) {
+            conversationMessages.push({ role: "user", content: userPrompt });
+            if (activeOutputText.trim()) {
+              conversationMessages.push({ role: "assistant", content: activeOutputText });
+            }
+            finishOutput(false);
           }
         };
 
@@ -583,6 +853,11 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
             if (turnSignal.aborted || requested) return;
 
             if (result.toolCalls.length > 0) {
+              // 工具前说的那句（“好，我看看”）先念出来，别等工具跑完。
+              flushSentences(true);
+              if (roundHadSpeech) ttsStream.flush?.();
+              const spokeThisRound = roundHadSpeech;
+              roundHadSpeech = false;
               workingMessages.push({
                 role: "assistant",
                 content: result.text || null,
@@ -597,22 +872,22 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
                 const toolResult = await executeToolCall(tc, turnSignal);
                 workingMessages.push({ role: "tool", tool_call_id: tc.id, content: toolResult });
               }
+              if (turnSignal.aborted || requested) return;
+
+              // 只有委派/取消这类“交出去就完”的工具：不用再问一轮 LLM，
+              // 当场答应一声就结束这一轮，结果之后由主 PA 回来再播。
+              if (result.toolCalls.every((tc) => ASYNC_TOOLS.has(tc.name))) {
+                if (!spokeThisRound) {
+                  const cancelOnly = result.toolCalls.every((tc) => tc.name === "cancel_task");
+                  speakCanned(cancelOnly ? cancelAck : delegationAck);
+                }
+                await completeTurn();
+                return;
+              }
               continue;
             }
 
-            flushSentences(true);
-            if (ttsStream) {
-              ttsStream.end();
-              await ttsStream.waitDone();
-            }
-
-            if (!turnSignal.aborted && !requested) {
-              conversationMessages.push({ role: "user", content: userPrompt });
-              if (activeOutputText.trim()) {
-                conversationMessages.push({ role: "assistant", content: activeOutputText });
-              }
-              finishOutput(false);
-            }
+            await completeTurn();
             return;
           }
         } catch (error) {
@@ -621,6 +896,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
           onEvent({ type: "error", code: "turn_error", message, fatal: false });
           finishOutput(true);
         } finally {
+          if (!ttsEnded) ttsStream.abort();
           if (activeTtsStream === ttsStream) activeTtsStream = undefined;
           if (activeAbort === abort) activeAbort = undefined;
         }
@@ -633,9 +909,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         try {
           const text = await asr.transcribe(pcm, { signal: asrAbort.signal });
           if (!text || asrAbort.signal.aborted || requested) return;
-          turnCounter += 1;
-          onEvent({ type: "user.transcript", itemId: `u-${turnCounter}`, text, final: true, startMs, endMs: stopMs });
-          await runTurn(text);
+          await handleTranscript(text, startMs, stopMs);
         } catch (error) {
           if (asrAbort.signal.aborted || requested) return;
           const message = error instanceof Error ? error.message : String(error);
@@ -643,6 +917,67 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         } finally {
           if (activeAbort === asrAbort) activeAbort = undefined;
         }
+      }
+
+      async function handleTranscript(text: string, startMs: number, stopMs: number): Promise<void> {
+        if (requested) return;
+        turnCounter += 1;
+        onEvent({ type: "user.transcript", itemId: `u-${turnCounter}`, text, final: true, startMs, endMs: stopMs });
+        await runTurn(text);
+      }
+
+      /** 真的开口了：停掉 PA，告诉上层用户在说话。 */
+      function beginUserSpeech(atMs: number): void {
+        if (activeAbort || activeOutputId) session.interrupt();
+        playbackUntilMs = 0;
+        speechStartMs = atMs;
+        onEvent({ type: "user.speech.started", atMs });
+      }
+
+      function classifyBargeIn(rawText: string): "interrupt" | "ignore" {
+        const text = normalizeForMatch(rawText);
+        if (!text) return "ignore";
+        if (isEcho(text, normalizeForMatch(`${pastAssistantText}${activeOutputText}`))) return "ignore";
+        // 这段音频是在 PA 忙时收到的，识别结果晚到也按附和处理。
+        if (isBackchannel(text)) return "ignore";
+        return "interrupt";
+      }
+
+      /** PA 忙的时候，这句话攒够一段就先识别一次，认出真内容就打断。 */
+      function probe(current: NonNullable<typeof utterance>): void {
+        current.probing = true;
+        current.probes += 1;
+        const audio = vad.currentAudio();
+        asr.transcribe(audio, { signal: AbortSignal.timeout(4000) })
+          .then((text) => {
+            current.probing = false;
+            if (requested || utterance !== current || current.confirmed) return;
+            if (classifyBargeIn(text) === "interrupt") {
+              current.confirmed = true;
+              beginUserSpeech(current.startMs);
+            }
+          })
+          .catch(() => {
+            current.probing = false;
+          });
+      }
+
+      /** PA 忙时开口、到说完都没确认的一句：整句识别后再决定是打断还是忽略。 */
+      async function settleGated(current: NonNullable<typeof utterance>, pcm: Buffer, stopMs: number): Promise<void> {
+        let text = "";
+        try {
+          text = await asr.transcribe(pcm, { signal: AbortSignal.timeout(8000) });
+        } catch (error) {
+          if (requested) return;
+          const message = error instanceof Error ? error.message : String(error);
+          onEvent({ type: "error", code: "asr_error", message, fatal: false });
+          return;
+        }
+        if (requested || !text) return;
+        if (classifyBargeIn(text) === "ignore") return;
+        beginUserSpeech(current.startMs);
+        onEvent({ type: "user.speech.stopped", atMs: stopMs });
+        enqueue(() => handleTranscript(text, current.startMs, stopMs));
       }
 
       function enqueue(fn: () => Promise<void>): void {
@@ -656,30 +991,31 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         sendAudio(pcm) {
           if (muted || requested || pcm.byteLength === 0) return;
           const t = now();
-          if (computeRms(pcm) >= vadEnergyThreshold) {
-            if (!inSpeech) {
-              if (activeAbort || activeOutputId) session.interrupt();
-              inSpeech = true;
-              speechStartMs = t;
-              speechChunks = [];
-              onEvent({ type: "user.speech.started", atMs: t });
+          // PA 还在出声（或刚停 300 ms 内）时，VAD 用更严的开口标准，少把回声当成人声。
+          const assistantPlaying = Boolean(activeOutputId) || t < playbackUntilMs + 300;
+          // PA 在说或在想：先不打断，等识别结果。
+          const busy = assistantPlaying || Boolean(activeAbort);
+          for (const event of vad.push(pcm, assistantPlaying)) {
+            if (event.type === "start") {
+              utteranceSeq += 1;
+              utterance = { id: utteranceSeq, gated: asrBargeIn && busy, confirmed: false, probing: false, probes: 0, startMs: t };
+              if (!utterance.gated) beginUserSpeech(t);
+              continue;
             }
-            lastVoiceMs = t;
-            speechChunks.push(Buffer.from(pcm));
-            return;
+            const current = utterance;
+            utterance = undefined;
+            if (!current || !current.gated || current.confirmed) {
+              const startMs = current?.startMs ?? speechStartMs;
+              onEvent({ type: "user.speech.stopped", atMs: t });
+              if (event.accepted) enqueue(() => handleUtterance(event.pcm, startMs, t));
+            } else if (event.accepted) {
+              void settleGated(current, event.pcm, t);
+            }
           }
-          if (inSpeech) {
-            speechChunks.push(Buffer.from(pcm));
-            if (t - lastVoiceMs >= vadHangoverMs) {
-              inSpeech = false;
-              const stopMs = t;
-              const fullPcm = Buffer.concat(speechChunks);
-              const startMs = speechStartMs;
-              speechChunks = [];
-              onEvent({ type: "user.speech.stopped", atMs: stopMs });
-              const minBytes = Math.floor((vadMinSpeechMs / 1000) * 16000 * 2);
-              if (fullPcm.byteLength >= minBytes) enqueue(() => handleUtterance(fullPcm, startMs, stopMs));
-            }
+          const current = utterance;
+          if (current?.gated && !current.confirmed && !current.probing && current.probes < 4 &&
+              vad.hasMinimumSpeech && vad.currentMs >= bargeInProbeMs * (current.probes + 1)) {
+            probe(current);
           }
         },
         sendText(text) {
@@ -705,13 +1041,18 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
             activeTtsStream.abort();
             activeTtsStream = undefined;
           }
+          playbackUntilMs = 0;
           finishOutput(true);
         },
         setMuted(value) {
           muted = value;
           if (muted) {
-            inSpeech = false;
-            speechChunks = [];
+            const current = utterance;
+            vad.reset();
+            utterance = undefined;
+            if (current && (!current.gated || current.confirmed)) {
+              onEvent({ type: "user.speech.stopped", atMs: now() });
+            }
           }
         },
         close() {

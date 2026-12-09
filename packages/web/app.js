@@ -22,8 +22,11 @@ const ui = {
   assistant: element("assistant-captions"),
 };
 const demoMode = new URLSearchParams(location.search).get("demo") === "1";
-const tokenKey = "pa-voice.token";
-const resumeKey = "pa-voice.resumeToken";
+const fragment = new URLSearchParams(location.hash.slice(1));
+const invited = fragment.get("call") === "1";
+if (invited) ui.start.textContent = "接通";
+const tokenKey = invited ? "pa-voice.call.token" : "pa-voice.token";
+const resumeKey = invited ? "pa-voice.call.resumeToken" : "pa-voice.resumeToken";
 const captions = { user: new Map(), assistant: new Map() };
 const captionScroll = { user: followCaptions(ui.user), assistant: followCaptions(ui.assistant) };
 const tasks = new Map();
@@ -75,9 +78,12 @@ Object.defineProperty(window, "__paVoice", {
   }),
 });
 
-const fragment = new URLSearchParams(location.hash.slice(1));
 if (fragment.has("token")) {
   token = fragment.get("token");
+  if (invited) {
+    sessionStorage.removeItem(resumeKey);
+    resumeToken = null;
+  }
   sessionStorage.setItem(tokenKey, token);
   fragment.delete("token");
   const rest = fragment.toString();

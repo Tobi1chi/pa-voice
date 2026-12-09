@@ -21,6 +21,7 @@ export function acceptPeer(
   token: string | null,
   helloTimeoutMs: number,
   onPeer: (peer: AudioPeer, hello: PeerHello) => void,
+  authorize?: (token: string, hello: PeerHello) => PeerHello | undefined,
 ): void {
   let accepted = false;
   let closing = false;
@@ -126,13 +127,14 @@ export function acceptPeer(
         close(4400, "握手格式有误");
         return;
       }
-      if (token !== null && !matchesToken(token, control.token)) {
+      const authorized = typeof control.token === "string" ? authorize?.(control.token, hello) : undefined;
+      if (token !== null && !matchesToken(token, control.token) && !authorized) {
         close(4401, "访问口令有误");
         return;
       }
       accepted = true;
       clearTimeout(helloTimer);
-      onPeer(peer, hello);
+      onPeer(peer, authorized ?? hello);
       return;
     }
     if (binary) {

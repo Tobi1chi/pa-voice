@@ -1,6 +1,8 @@
 export function createPlaybackQueue({ sampleRate, outputRate, epoch = 0, onReport, bufferMs = 60 }) {
-  const step = outputRate / sampleRate;
-  const bufferSamples = outputRate * bufferMs / 1000;
+  // Use integer positions so resampling cannot leave a fraction in an empty queue.
+  // A source sample spans sampleRate ticks and each rendered sample advances outputRate ticks.
+  const ticksPerMs = sampleRate * outputRate / 1000;
+  const bufferTicks = bufferMs * ticksPerMs;
   const reportInterval = Math.round(sampleRate / 10);
   const fadeSamples = Math.max(1, Math.round(sampleRate * 0.005));
   const gainStep = 0.8 / Math.max(1, Math.round(sampleRate * 0.02));
@@ -18,7 +20,7 @@ export function createPlaybackQueue({ sampleRate, outputRate, epoch = 0, onRepor
     if (frame.epoch !== epoch || completed.has(frame.outputId)) return null;
     if (!outputs.has(frame.outputId)) {
       const output = {
-        id: frame.outputId, chunks: [], position: 0, remaining: 0, played: 0,
+        id: frame.outputId, chunks: [], positionTicks: 0, remainingTicks: 0, playedTicks: 0,
         ready: false, end: false, seq: -1,
       };
       outputs.set(frame.outputId, output);
@@ -28,7 +30,7 @@ export function createPlaybackQueue({ sampleRate, outputRate, epoch = 0, onRepor
   }
 
   function report(output, ended) {
-    onReport({ epoch, outputId: output.id, playedMs: output.played * 1000 / outputRate, ended });
+    onReport({ epoch, outputId: output.id, playedMs: output.playedTicks / ticksPerMs, ended });
     untilReport = reportInterval;
   }
 
@@ -41,21 +43,17 @@ export function createPlaybackQueue({ sampleRate, outputRate, epoch = 0, onRepor
 
   function sample(output) {
     const chunk = output.chunks[0];
-    const index = Math.floor(output.position);
+    const position = output.positionTicks / sampleRate;
+    const index = Math.floor(position);
     const left = chunk[index];
     const right = chunk[index + 1] ?? output.chunks[1]?.[0] ?? left;
-    const value = left + (right - left) * (output.position - index);
-    const consumed = Math.min(step, output.remaining);
-    output.played += consumed;
-    output.remaining = Math.max(0, output.remaining - consumed);
-    output.position += consumed;
-    while (output.chunks.length && output.position >= output.chunks[0].length - 1e-8) {
-      output.position = Math.max(0, output.position - output.chunks.shift().length);
-    }
-    if (output.remaining < 1e-8) {
-      output.remaining = 0;
-      output.position = 0;
-      output.chunks.length = 0;
+    const value = left + (right - left) * (position - index);
+    const consumed = Math.min(outputRate, output.remainingTicks);
+    output.playedTicks += consumed;
+    output.remainingTicks -= consumed;
+    output.positionTicks += consumed;
+    while (output.chunks.length && output.positionTicks >= output.chunks[0].length * sampleRate) {
+      output.positionTicks -= output.chunks.shift().length * sampleRate;
     }
     return value;
   }
@@ -72,7 +70,7 @@ export function createPlaybackQueue({ sampleRate, outputRate, epoch = 0, onRepor
       for (let i = 0; i < samples.length; i++) samples[i] = view.getInt16(i * 2, true) / 32768;
       output.seq = frame.seq;
       output.chunks.push(samples);
-      output.remaining += samples.length;
+      output.remainingTicks += samples.length * sampleRate;
     },
     end(frame) {
       const output = outputFor(frame);
@@ -81,7 +79,7 @@ export function createPlaybackQueue({ sampleRate, outputRate, epoch = 0, onRepor
     flush(nextEpoch) {
       if (nextEpoch < epoch) return;
       const current = queue[0];
-      if (current) report(current, current.end && current.remaining === 0);
+      if (current) report(current, current.end && current.remainingTicks === 0);
       fadeFrom = lastSample;
       fadeRemaining = fadeSamples;
       outputs.clear();
@@ -100,14 +98,14 @@ export function createPlaybackQueue({ sampleRate, outputRate, epoch = 0, onRepor
           samples[i] = lastSample;
           continue;
         }
-        while (queue[0]?.end && queue[0].remaining === 0) finish(queue[0]);
+        while (queue[0]?.end && queue[0].remainingTicks === 0) finish(queue[0]);
         const output = queue[0];
         let value = 0;
         if (output) {
-          if (output.end || output.remaining >= bufferSamples) output.ready = true;
-          if (output.ready && output.remaining > 0) {
+          if (output.end || output.remainingTicks >= bufferTicks) output.ready = true;
+          if (output.ready && output.remainingTicks > 0) {
             value = sample(output);
-            if (output.remaining === 0) {
+            if (output.remainingTicks === 0) {
               if (output.end) finish(output);
               else output.ready = false;
             }
@@ -123,8 +121,8 @@ export function createPlaybackQueue({ sampleRate, outputRate, epoch = 0, onRepor
       return {
         epoch,
         outputId: current?.id ?? null,
-        playing: Boolean(current?.ready && current.remaining > 0),
-        queueMs: queue.reduce((sum, output) => sum + output.remaining, 0) * 1000 / outputRate,
+        playing: Boolean(current?.ready && current.remainingTicks > 0),
+        queueMs: queue.reduce((sum, output) => sum + output.remainingTicks, 0) / ticksPerMs,
       };
     },
   };

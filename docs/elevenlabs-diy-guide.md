@@ -19,7 +19,7 @@
 }
 ```
 
-DSH 配置里将 `provider` 设为 `"elevenlabs"` 即可。
+在 DSH 配置里将 `provider` 设为 `"elevenlabs"`。公开 Agent 可用 `agentId` 直连，填写 `apiKey` 后服务端会先获取签名 WebSocket 地址。`overrideConfig` 默认关闭，开启时需在 Agent 后台允许覆盖提示词或音色。保留 Agent 的语音模式并启用 `audio`、`interruption`、`user_transcript` 和 `agent_response` 事件。可同时启用 `agent_response_complete` 来显式结束回复。[官方 WebSocket 接入指南](https://elevenlabs.io/docs/eleven-agents/libraries/web-sockets) · [客户端事件](https://elevenlabs.io/docs/eleven-agents/customization/events/client-events)
 
 ### 2. 在 ElevenLabs Agent 后台注册两个核心 Client Tool
 
@@ -225,7 +225,7 @@ DSH 插件会自动读取 `<dataDir>/hotwords.json` 并内置注册 `update_asr_
 
 ## 五、`qwen-elevenlabs` 混合实时语音 Provider
 
-如果你希望使用 **本地 FunASR 语音识别 + Qwen（或兼容 OpenAI 接口的模型）大脑 + ElevenLabs 克隆音色 TTS**，可将 DSH 的 `provider` 设为 `"qwen-elevenlabs"`。
+如果你希望使用 **本地 FunASR 语音识别 + LLM 大脑（默认 OpenAI `gpt-6.1-terra`，任何兼容 OpenAI Chat Completions 的模型都行，比如 Qwen）+ ElevenLabs 克隆音色 TTS**，可将 DSH 的 `provider` 设为 `"qwen-elevenlabs"`。
 
 ### `<dataDir>/config.json` 配置示例（权限 `0600`）
 
@@ -233,15 +233,34 @@ DSH 插件会自动读取 `<dataDir>/hotwords.json` 并内置注册 `update_asr_
 {
   "qwenElevenlabs": {
     "llmApiKey": "sk-xxxxxxxxxxxxxxxxxxxxxxxx",
-    "llmBaseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-    "llmModel": "qwen-plus",
+    "llmModel": "gpt-6.1-terra",
     "funasrUrl": "http://192.168.5.25:8790",
     "elevenlabsApiKey": "sk_xxxxxxxxxxxxxxxxxxxxxxxx",
     "elevenlabsVoiceId": "voice_xxxxxxxxxxxxxxxxxxxx",
-    "elevenlabsModelId": "eleven_flash_v2_5"
+    "elevenlabsModelId": "eleven_v4",
+    "elevenlabsLanguageCode": "zh",
+    "elevenlabsStability": 0.38,
+    "elevenlabsSimilarity": 0.8
   }
 }
 ```
 
-- `llmBaseUrl`、`llmModel`、`elevenlabsModelId` 均为可选，默认分别使用阿里云百炼兼容地址、`qwen-plus` 与 `eleven_flash_v2_5`。
+- LLM 默认 `gpt-6.1-terra`，走 `https://api.openai.com/v1/chat/completions`。`llmApiKey` 不写时用环境变量 `OPENAI_API_KEY`。
+  - gpt-5/6 系列在 Chat Completions 里带工具时只接受 `reasoning_effort: "none"`，适配器会自动带上；不带或改成 `low` 会返回 400。
+  - 国内直连 `api.openai.com` 会超时。走本机代理时，启动 DSH 前要设 `HTTPS_PROXY` 和 `NODE_USE_ENV_PROXY=1`，Node 自带的 `fetch` 才会走代理。
+  - 想换回 Qwen：`"llmBaseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"`、`"llmModel": "qwen-plus"`，`llmApiKey` 填百炼的密钥。
+- 延迟优化：
+  - 每一轮一开始就把 TTS 连上，和 LLM 思考同时进行；这一轮没说话就自动关掉。
+  - 模型只调用了 `delegate_to_pa` / `cancel_task` 时，不再问第二轮 LLM，当场说一句应答。应答可以用 `"delegationAck"`、`"cancelAck"` 按人设改写，比如 `"好呀，人家这就去看看。"`。模型自己先说了话的话，就不再加这句。
+- 语音检测（VAD，见 `packages/providers/src/vad.ts`）：阈值跟着背景噪声自动调整，开口时会带上前 300 ms 的音频，句尾静音默认 700 ms 后收句。PA 播放时使用更高的能量阈值，累计有声部分达到 `vadMinSpeechMs` 后才送 FunASR 确认是否抢话。可在 `qwenElevenlabs` 里调整以下参数。
+  - `vadEnergyThreshold`：开口阈值下限，默认 220。总漏听就调低，总被杂音打断就调高。
+  - `vadHangoverMs`：句尾静音多久收句，默认 700。
+  - `vadMinSpeechMs`：有声部分少于多少毫秒就不送识别，默认 150。
+- 语音里说“记住某某这个词”会同步给 FunASR（`POST /hotwords`，`{"action":"set","words":[...]}`）。
+- Provider 名字 `qwen-elevenlabs` 和配置段 `qwenElevenlabs` 是历史名字，为了不破坏现有配置先没改。
+- TTS 相关项都可选，默认值和官方 ElevenLabs Agent（昔涟、流萤）后台配置一致：`eleven_v4`、`zh`、stability `0.38`、similarity `0.8`。
+  - `eleven_v3*` / `eleven_v4*` 只能走 **text-to-dialogue** WebSocket（`/v1/text-to-dialogue/stream-input`），旧的 text-to-speech stream-input 会直接返回 `unsupported_model`。适配器按模型名自动选端点。
+  - 要更低首包延迟可以改成 `eleven_v4_turbo`（实测首包约 0.7 秒，`eleven_v4` 约 1.4 秒）。
+  - 仍可用 `eleven_flash_v2_5`，会走旧端点并带上 `language_code`；不带语言码时克隆音色读中文容易带口音。
+- 自建流程会在系统提示词后自动加一段“语音输出要求”（不用 Markdown/表情/动作描写、数字写成中文读法），作用相当于官方 Agent 的 `text_normalisation_type: system_prompt`；送进 TTS 前还会再清理一遍 Markdown、表情和波浪号。屏幕上的字幕保留原文。
 - `<dataDir>/tools.json` 中的 DIY 工具、`update_asr_hotword`、`delegate_to_pa` 与 `cancel_task` 会自动注入到 Qwen 的 `tools` 参数中，无需额外在外部后台手动配置。

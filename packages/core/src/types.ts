@@ -76,7 +76,7 @@ export type VoiceProviderEvent =
 
 // ---------- AudioTransport ----------
 
-export interface PeerHello { client: string; resumeToken?: string; inputRate: number; outputRate: number; }
+export interface PeerHello { client: string; resumeToken?: string; inputRate: number; outputRate: number; invited?: { key: string; reason: string }; }
 
 export interface AudioFrame { epoch: number; outputId: string; seq: number; pcm: Uint8Array; }
 

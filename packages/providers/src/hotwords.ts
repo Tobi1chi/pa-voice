@@ -106,7 +106,8 @@ export function createHotwordTool(options: HotwordToolOptions): VoiceTool {
         const response = await fetchImpl(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ hotwords: words }),
+          // FunASR 服务要 action 字段；用 set 让它和本地列表完全一致。
+          body: JSON.stringify({ action: "set", words }),
           signal: ctx.signal,
         });
         if (!response.ok) {

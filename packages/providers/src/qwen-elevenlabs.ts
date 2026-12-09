@@ -11,13 +11,24 @@ import type { ToolRegistry } from "./tools.ts";
 
 export interface QwenElevenLabsOptions {
   llmApiKey: string;
+  /** 默认 OpenAI Chat Completions；任何 OpenAI 兼容接口都行（比如百炼的 Qwen）。 */
   llmBaseUrl?: string;
+  /** 默认 gpt-6.1-terra。 */
   llmModel?: string;
   funasrUrl: string;
   elevenlabsApiKey: string;
   elevenlabsVoiceId: string;
+  /** 默认 eleven_v4（和官方 Agent 一致）；要更低延迟可以用 eleven_v4_turbo。 */
   elevenlabsModelId?: string;
+  /** 默认 "zh"。 */
+  elevenlabsLanguageCode?: string;
+  elevenlabsStability?: number;
+  elevenlabsSimilarity?: number;
   elevenlabsBaseUrl?: string;
+  outputRate?: 16000 | 24000;
+  /** 委派时马上说的话，比如“好呀，人家这就去看看。” */
+  delegationAck?: string;
+  cancelAck?: string;
   hotwords?: HotwordStore;
   tools?: ToolRegistry;
   vadEnergyThreshold?: number;
@@ -43,10 +54,17 @@ export function createQwenElevenLabsProvider(options: QwenElevenLabsOptions): Vo
       apiKey: options.elevenlabsApiKey,
       voiceId: options.elevenlabsVoiceId,
       modelId: options.elevenlabsModelId,
+      languageCode: options.elevenlabsLanguageCode,
+      stability: options.elevenlabsStability,
+      similarityBoost: options.elevenlabsSimilarity,
+      outputRate: options.outputRate,
       baseUrl: options.elevenlabsBaseUrl,
       connectTimeoutMs: options.connectTimeoutMs,
       WebSocketImpl: options.WebSocketImpl,
     }),
+    outputRate: options.outputRate,
+    delegationAck: options.delegationAck,
+    cancelAck: options.cancelAck,
     hotwords: options.hotwords,
     tools: options.tools,
     vadEnergyThreshold: options.vadEnergyThreshold,

@@ -1,4 +1,4 @@
-import { closeSync, fchmodSync, fstatSync, ftruncateSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, fchmodSync, fstatSync, ftruncateSync, openAsBlob, openSync, readFileSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +6,7 @@ import type { Context } from "@deepseek-ai/cordis";
 import { SessionId } from "@deepseek-ai/dsh-session";
 import Schema from "@deepseek-ai/schemastery";
 import { createCallManager, defaultConfig, openVoiceStore } from "@pa-voice/core";
-import type { DeliveryResult, PaContextSource, UserDelivery, VoiceProvider } from "@pa-voice/core";
+import type { DeliveryResult, PaContextSource, PeerHello, UserDelivery, VoiceProvider } from "@pa-voice/core";
 import { createElevenLabsAgentProvider } from "@pa-voice/providers/elevenlabs";
 import { createFakeProvider } from "@pa-voice/providers/fake";
 import { createHotwordTool, HotwordStore } from "@pa-voice/providers/hotwords";
@@ -18,6 +18,7 @@ import { createWsTransport, loadOrCreateTokenIn } from "@pa-voice/transport-ws";
 import { createAgentmsgDelegator, isVoiceHandoff } from "./agentmsg-delegator.ts";
 import type { PaAgentmsg } from "./agentmsg-types.ts";
 import { createSessionDelegator, recentSessionTurns } from "./session-delegator.ts";
+import { voiceNote } from "./voice-note.ts";
 
 export const name = "pa-voice";
 export const inject = [];
@@ -27,6 +28,15 @@ export interface PaVoice {
   readonly url: string | undefined;
   readonly providers: VoiceProviderRegistry;
   deliver(delivery: UserDelivery): Promise<DeliveryResult>;
+  callUser(key: string, reason: string, tone?: "urgent" | "gentle", checkIn?: CheckIn): Promise<boolean>;
+  startAppCall(): string | undefined;
+  synthesizeNote(text: string, signal?: AbortSignal): ReturnType<typeof voiceNote>;
+}
+
+interface CheckIn { opener?: string; questions?: string[] }
+
+interface AppCalls {
+  ring(offer: CheckIn & { key: string; text: string; expiresAt: number; tone?: "urgent" | "gentle"; accept(): string | undefined; decline(): void }): Promise<boolean>;
 }
 
 declare module "@deepseek-ai/cordis" {
@@ -60,6 +70,7 @@ export const Config = Schema.object({
   provider: Schema.string().default("fake"),
   host: Schema.string().default("127.0.0.1"),
   port: Schema.natural().max(65_535).default(8787),
+  publicUrl: Schema.string(),
   dataDir: Schema.string().default(defaultDataDir()),
   mainSessionId: Schema.string().default("pa-main"),
   personaFile: Schema.string(),
@@ -133,6 +144,14 @@ function loadElevenLabs(directory: string, warn: (message: string) => void): {
   };
 }
 
+function positiveNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function unitNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : undefined;
+}
+
 function loadQwenElevenLabs(directory: string, warn: (message: string) => void): {
   llmApiKey: string;
   llmBaseUrl?: string;
@@ -141,7 +160,15 @@ function loadQwenElevenLabs(directory: string, warn: (message: string) => void):
   elevenlabsApiKey: string;
   elevenlabsVoiceId: string;
   elevenlabsModelId?: string;
+  elevenlabsLanguageCode?: string;
+  elevenlabsStability?: number;
+  elevenlabsSimilarity?: number;
   elevenlabsBaseUrl?: string;
+  delegationAck?: string;
+  cancelAck?: string;
+  vadEnergyThreshold?: number;
+  vadHangoverMs?: number;
+  vadMinSpeechMs?: number;
 } | undefined {
   const config = readPrivateConfigJson(directory, "Qwen+ElevenLabs 语音", warn) as {
     qwenElevenlabs?: {
@@ -152,17 +179,28 @@ function loadQwenElevenLabs(directory: string, warn: (message: string) => void):
       elevenlabsApiKey?: unknown;
       elevenlabsVoiceId?: unknown;
       elevenlabsModelId?: unknown;
+      elevenlabsLanguageCode?: unknown;
+      elevenlabsStability?: unknown;
+      elevenlabsSimilarity?: unknown;
       elevenlabsBaseUrl?: unknown;
+      delegationAck?: unknown;
+      cancelAck?: unknown;
+      vadEnergyThreshold?: unknown;
+      vadHangoverMs?: unknown;
+      vadMinSpeechMs?: unknown;
     };
   } | undefined;
   if (!config) return;
   const section = config.qwenElevenlabs;
-  const llmApiKey = typeof section?.llmApiKey === "string" ? section.llmApiKey.trim() : "";
+  // 没写 llmApiKey 时用环境变量 OPENAI_API_KEY（默认模型是 gpt-6.1-terra）。
+  const llmApiKey = typeof section?.llmApiKey === "string" && section.llmApiKey.trim()
+    ? section.llmApiKey.trim()
+    : process.env.OPENAI_API_KEY?.trim() ?? "";
   const funasrUrl = typeof section?.funasrUrl === "string" ? section.funasrUrl.trim() : "";
   const elevenlabsApiKey = typeof section?.elevenlabsApiKey === "string" ? section.elevenlabsApiKey.trim() : "";
   const elevenlabsVoiceId = typeof section?.elevenlabsVoiceId === "string" ? section.elevenlabsVoiceId.trim() : "";
   if (!llmApiKey || !funasrUrl || !elevenlabsApiKey || !elevenlabsVoiceId) {
-    warn(`Qwen+ElevenLabs 语音未启动。${join(directory, "config.json")} 需要填写 qwenElevenlabs.llmApiKey、funasrUrl、elevenlabsApiKey 和 elevenlabsVoiceId。`);
+    warn(`Qwen+ElevenLabs 语音未启动。${join(directory, "config.json")} 需要填写 qwenElevenlabs.llmApiKey（或设置环境变量 OPENAI_API_KEY）、funasrUrl、elevenlabsApiKey 和 elevenlabsVoiceId。`);
     return;
   }
   return {
@@ -173,6 +211,14 @@ function loadQwenElevenLabs(directory: string, warn: (message: string) => void):
     elevenlabsApiKey,
     elevenlabsVoiceId,
     elevenlabsModelId: typeof section?.elevenlabsModelId === "string" && section.elevenlabsModelId.trim() ? section.elevenlabsModelId.trim() : undefined,
+    elevenlabsLanguageCode: typeof section?.elevenlabsLanguageCode === "string" && section.elevenlabsLanguageCode.trim() ? section.elevenlabsLanguageCode.trim() : undefined,
+    elevenlabsStability: unitNumber(section?.elevenlabsStability),
+    elevenlabsSimilarity: unitNumber(section?.elevenlabsSimilarity),
+    delegationAck: typeof section?.delegationAck === "string" && section.delegationAck.trim() ? section.delegationAck.trim() : undefined,
+    cancelAck: typeof section?.cancelAck === "string" && section.cancelAck.trim() ? section.cancelAck.trim() : undefined,
+    vadEnergyThreshold: positiveNumber(section?.vadEnergyThreshold),
+    vadHangoverMs: positiveNumber(section?.vadHangoverMs),
+    vadMinSpeechMs: positiveNumber(section?.vadMinSpeechMs),
     elevenlabsBaseUrl: typeof section?.elevenlabsBaseUrl === "string" && section.elevenlabsBaseUrl.trim() ? section.elevenlabsBaseUrl.trim() : undefined,
   };
 }
@@ -209,6 +255,38 @@ export function apply(ctx: Context, config: Config): void {
   let apiKey: string | undefined;
   let url: string | undefined;
   let manager: ReturnType<typeof createCallManager> | undefined;
+  let invitation: { key: string; reason: string; expiresAt: number; ticket: string; accepted: boolean; resumeToken?: string } | undefined;
+  const publicUrl = URL.parse(config.publicUrl ?? "");
+  const callAddress = publicUrl?.protocol === "https:" && publicUrl.pathname === "/" &&
+    !publicUrl.username && !publicUrl.password && !publicUrl.search && !publicUrl.hash ? publicUrl : undefined;
+
+  function authorize(ticket: string, hello: PeerHello): PeerHello | undefined {
+    const call = invitation;
+    if (!call?.accepted || call.ticket !== ticket) return;
+    if (call.resumeToken) {
+      if (call.resumeToken === hello.resumeToken && manager?.current?.session.resumeToken === hello.resumeToken) return hello;
+    } else if (!manager?.current && call.expiresAt > Date.now()) {
+      return { ...hello, resumeToken: undefined, invited: { key: call.key, reason: call.reason } };
+    }
+  }
+
+  function callUrl(address: URL, ticket: string): string {
+    const target = new URL(address);
+    target.hash = new URLSearchParams({ token: ticket, call: "1" }).toString();
+    return target.href;
+  }
+
+  function noteConfig() {
+    const file = readPrivateConfigJson(dataDir, "语音消息", message => log("warn", message));
+    const notes = file?.voiceNotes as { apiKey?: string; voiceId?: string; modelId?: string } | undefined;
+    const agent = file?.elevenlabs as { apiKey?: string; voiceId?: string } | undefined;
+    const diy = file?.qwenElevenlabs as { elevenlabsApiKey?: string; elevenlabsVoiceId?: string; elevenlabsModelId?: string } | undefined;
+    return {
+      apiKey: notes?.apiKey || agent?.apiKey || diy?.elevenlabsApiKey || process.env.ELEVENLABS_API_KEY,
+      voiceId: notes?.voiceId || agent?.voiceId || diy?.elevenlabsVoiceId,
+      modelId: notes?.modelId || diy?.elevenlabsModelId || "eleven_v4_turbo",
+    };
+  }
 
   function log(level: "info" | "warn" | "error", message: string): void {
     for (const secret of [token, apiKey]) {
@@ -274,6 +352,40 @@ export function apply(ctx: Context, config: Config): void {
     get active() { return Boolean(manager?.current); },
     get url() { return url; },
     providers,
+    startAppCall() {
+      if (!url || !callAddress || !token || manager?.current || invitation && invitation.expiresAt > Date.now()) return;
+      const ticket = randomBytes(32).toString("base64url");
+      invitation = { key: randomUUID(), reason: "", expiresAt: Date.now() + 60_000, ticket, accepted: true };
+      return callUrl(callAddress, ticket);
+    },
+    async callUser(key, reason, tone, checkIn) {
+      const app = ctx.get("paAppCalls") as AppCalls | undefined;
+      if (!app || !url || !callAddress || !token || manager?.current) return false;
+      if (invitation && invitation.expiresAt > Date.now()) return invitation.key === key;
+      const call = {
+        key, reason, expiresAt: Date.now() + 60_000,
+        ticket: randomBytes(32).toString("base64url"), accepted: false,
+      };
+      invitation = call;
+      const delivered = await app.ring({
+        key, text: reason, expiresAt: call.expiresAt, tone,
+        opener: checkIn?.opener?.trim() || undefined,
+        questions: checkIn?.questions?.map(question => question.trim()).filter(Boolean).slice(0, 2),
+        accept() {
+          if (invitation !== call || call.expiresAt <= Date.now() || manager?.current) return;
+          call.accepted = true;
+          return callUrl(callAddress, call.ticket);
+        },
+        decline() { if (invitation === call) invitation = undefined; },
+      });
+      if (!delivered && invitation === call && !call.accepted) invitation = undefined;
+      return delivered || call.accepted;
+    },
+    async synthesizeNote(text, signal) {
+      const { apiKey, voiceId, modelId } = noteConfig();
+      if (!apiKey || !voiceId) throw new Error("尚未配置语音消息的 ElevenLabs 密钥或音色");
+      return voiceNote(dataDir, text, { apiKey, voiceId, modelId }, signal);
+    },
     async deliver(delivery) {
       const call = manager?.current;
       if (!call) return { delivered: false, reason: "no-call" };
@@ -289,6 +401,22 @@ export function apply(ctx: Context, config: Config): void {
     },
   };
   ctx.provide("paVoice", voice);
+  if (!ctx.get("paTranscriber")) ctx.provide("paTranscriber", {
+    async transcribe(attachment: { path: string; mime: string; name?: string }) {
+      const { apiKey } = noteConfig();
+      if (!apiKey) return;
+      const audio = await openAsBlob(attachment.path, { type: attachment.mime });
+      const form = new FormData();
+      form.set("file", audio, attachment.name ?? "voice");
+      form.set("model_id", "scribe_v2");
+      const response = await fetch("https://api.elevenlabs.io/v1/speech-to-text", {
+        method: "POST", body: form, headers: { "xi-api-key": apiKey }, signal: AbortSignal.timeout(15_000),
+      });
+      if (!response.ok) throw new Error(`语音消息转写失败（HTTP ${response.status}）`);
+      const result = await response.json() as { text?: string };
+      return result.text?.trim() || undefined;
+    },
+  });
   const recipient = { id: "voice", priority: 100, deliver: voice.deliver };
   void ctx.inject(["paAgentmsg"], (scope) => {
     scope.effect(() => scope.get("paAgentmsg")!.setUserRecipient(recipient));
@@ -318,6 +446,7 @@ export function apply(ctx: Context, config: Config): void {
     async function stopTransport() {
       const closing = manager?.close();
       manager = undefined;
+      invitation = undefined;
       url = undefined;
       await Promise.all([closing, transport?.stop()]);
       store?.close();
@@ -329,12 +458,21 @@ export function apply(ctx: Context, config: Config): void {
       try {
         store = openVoiceStore(join(dataDir, "voice.sqlite"));
         token = config.requireToken ? loadOrCreateTokenIn(dataDir) : null;
-        transport = createWsTransport({ host: config.host, port: config.port, token });
+        transport = createWsTransport({
+          host: config.host, port: config.port, token, authorize,
+          allowedOrigins: callAddress ? [callAddress.origin] : [],
+        });
         manager = createCallManager({
           store, provider, context, config: config.timing, log,
           selectDelegator: () => service() ? agentmsg : sessionDelegator,
+          onEnded() { if (invitation?.resumeToken) invitation = undefined; },
         });
-        const listening = await transport.start(manager.attach);
+        const listening = await transport.start((peer, hello) => {
+          manager?.attach(peer, hello);
+          if (hello.invited && invitation?.key === hello.invited.key) {
+            invitation.resumeToken = manager?.current?.session.resumeToken;
+          }
+        });
         const urlFile = join(dataDir, "url.txt");
         writePrivateUrl(urlFile, token ? `${listening.url}#token=${encodeURIComponent(token)}` : listening.url);
         url = listening.url;
@@ -354,3 +492,4 @@ export function apply(ctx: Context, config: Config): void {
     };
   });
 }
+import { randomBytes, randomUUID } from "node:crypto";

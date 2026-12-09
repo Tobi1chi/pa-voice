@@ -56,6 +56,12 @@ export function createCallManager(options: Omit<SessionOptions, "delegator" | "c
       const delegator = selectDelegator();
       const session = createVoiceSession({
         ...options, delegator, conversationId: recoverId,
+        context: hello.invited?.reason ? {
+          async load() {
+            const context = await options.context?.load() ?? { persona: "你是用户的个人助理。" };
+            return { ...context, situation: [context.situation, `是你打来的电话。来电缘由：${hello.invited!.reason}`].filter(Boolean).join("\n") };
+          },
+        } : options.context,
         onEnded(reason) {
           if (current?.session === session) current = undefined;
           options.onEnded?.(reason);
@@ -64,7 +70,11 @@ export function createCallManager(options: Omit<SessionOptions, "delegator" | "c
       recoverId = undefined;
       current = { session, delegator };
       session.attach(peer, hello);
-      void session.start().catch(() => { /* The session reports the connection failure to the peer. */ });
+      void session.start().then(() => {
+        if (hello.invited?.reason) {
+          return session.deliver({ key: hello.invited.key, text: hello.invited.reason, urgent: false });
+        }
+      }).catch(() => { /* The session reports the connection failure to the peer. */ });
     },
     close,
   };
