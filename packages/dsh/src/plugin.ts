@@ -26,10 +26,12 @@ export const inject = [];
 export interface PaVoice {
   readonly active: boolean;
   readonly url: string | undefined;
+  readonly webCallAvailable: boolean;
   readonly providers: VoiceProviderRegistry;
   deliver(delivery: UserDelivery): Promise<DeliveryResult>;
   callUser(key: string, reason: string, tone?: "urgent" | "gentle", checkIn?: CheckIn): Promise<boolean>;
   startAppCall(): string | undefined;
+  startWebCall(): string | undefined;
   synthesizeNote(text: string, signal?: AbortSignal): ReturnType<typeof voiceNote>;
 }
 
@@ -262,10 +264,11 @@ export function apply(ctx: Context, config: Config): void {
 
   function authorize(ticket: string, hello: PeerHello): PeerHello | undefined {
     const call = invitation;
-    if (!call?.accepted || call.ticket !== ticket) return;
+    if (!call?.accepted) return;
     if (call.resumeToken) {
-      if (call.resumeToken === hello.resumeToken && manager?.current?.session.resumeToken === hello.resumeToken) return hello;
-    } else if (!manager?.current && call.expiresAt > Date.now()) {
+      const resuming = call.resumeToken === hello.resumeToken && manager?.current?.session.resumeToken === hello.resumeToken;
+      if (resuming && (ticket === call.resumeToken || ticket === call.ticket)) return hello;
+    } else if (call.ticket === ticket && !manager?.current && call.expiresAt > Date.now()) {
       return { ...hello, resumeToken: undefined, invited: { key: call.key, reason: call.reason } };
     }
   }
@@ -274,6 +277,20 @@ export function apply(ctx: Context, config: Config): void {
     const target = new URL(address);
     target.hash = new URLSearchParams({ token: ticket, call: "1" }).toString();
     return target.href;
+  }
+
+  function webCallAddress(): URL | undefined {
+    if (!url) return;
+    if (callAddress) return callAddress;
+    const local = new URL(url);
+    if (["localhost", "127.0.0.1", "[::1]"].includes(local.hostname)) return local;
+  }
+
+  function startCall(address: URL | undefined): string | undefined {
+    if (!url || !address || !token || manager?.current || invitation && invitation.expiresAt > Date.now()) return;
+    const ticket = randomBytes(32).toString("base64url");
+    invitation = { key: randomUUID(), reason: "", expiresAt: Date.now() + 60_000, ticket, accepted: true };
+    return callUrl(address, ticket);
   }
 
   function noteConfig() {
@@ -351,13 +368,10 @@ export function apply(ctx: Context, config: Config): void {
   const voice: PaVoice = {
     get active() { return Boolean(manager?.current); },
     get url() { return url; },
+    get webCallAvailable() { return Boolean(token && webCallAddress()); },
     providers,
-    startAppCall() {
-      if (!url || !callAddress || !token || manager?.current || invitation && invitation.expiresAt > Date.now()) return;
-      const ticket = randomBytes(32).toString("base64url");
-      invitation = { key: randomUUID(), reason: "", expiresAt: Date.now() + 60_000, ticket, accepted: true };
-      return callUrl(callAddress, ticket);
-    },
+    startAppCall: () => startCall(callAddress),
+    startWebCall: () => startCall(webCallAddress()),
     async callUser(key, reason, tone, checkIn) {
       const app = ctx.get("paAppCalls") as AppCalls | undefined;
       if (!app || !url || !callAddress || !token || manager?.current) return false;

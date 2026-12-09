@@ -245,6 +245,10 @@ function receive(data) {
       backoff = 500;
       resumeToken = message.resumeToken;
       sessionStorage.setItem(resumeKey, resumeToken);
+      if (invited) {
+        token = null;
+        sessionStorage.removeItem(tokenKey);
+      }
       epoch = message.epoch;
       inputRate = message.inputRate;
       outputRate = message.outputRate;
@@ -297,7 +301,7 @@ function connect() {
   ws.onopen = () => {
     if (socket !== ws) return;
     ws.send(JSON.stringify({
-      type: "hello", v: 1, token: token || undefined, client: "web",
+      type: "hello", v: 1, token: (invited ? resumeToken || token : token) || undefined, client: "web",
       resumeToken: resumeToken || undefined, inputRate, outputRate,
     }));
   };
@@ -316,8 +320,10 @@ function connect() {
         token = null;
         sessionStorage.removeItem(tokenKey);
       }
-      endCall(false, false);
-      notice(code === 4401 ? "访问口令有误，请重新开始通话并输入口令。" : "握手失败，请刷新页面后再试。", "error");
+      endCall(false, code === 4401 && invited);
+      notice(code === 4401
+        ? invited ? "通话链接已失效，请从 PA 重新打开语音。" : "访问口令有误，请重新开始通话并输入口令。"
+        : "握手失败，请刷新页面后再试。", "error");
       return;
     }
     flush(epoch);
@@ -345,6 +351,10 @@ function micError(error) {
 async function start() {
   if (audio) return;
   notice();
+  if (invited && !token && !resumeToken) {
+    notice("通话链接已失效，请从 PA 重新打开语音。", "error");
+    return;
+  }
   if (!isSecureContext || (!demoMode && !navigator.mediaDevices?.getUserMedia)) {
     notice("麦克风需要安全连接。电脑可用 ssh -L 转发后打开 http://localhost，手机请用 HTTPS 地址。", "error");
     return;
@@ -361,7 +371,7 @@ async function start() {
     const resumed = context.resume();
     connection = "connecting";
     render();
-    if (token === null) {
+    if (!invited && token === null) {
       token = prompt("请输入 PA 语音的访问口令。未设置口令时可以留空。");
       if (token === null) {
         await resumed;
