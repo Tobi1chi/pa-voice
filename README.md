@@ -4,17 +4,7 @@
 
 # pa-voice
 
-**PA 实时全双工语音外壳：边听边说、随时打断，任务委派给唯一主 PA**
-
-## 主 PA 来电与语音消息
-
-在 pa-app 的 `.env` 设置 `PA_VOICE_PROVIDER=elevenlabs`。来电还需要已配对且在线的 pa-mobile，以及手机可访问的 `PA_VOICE_PUBLIC_URL`。该地址须为 HTTPS 站点首页，将网页及 `/ws` 转发到语音监听端口，默认 `127.0.0.1:8787`。
-
-- 主 PA 调用 `voice_call` 时，用 `reason` 作为来电缘由。在线手机收到来电，接听后打开语音通话页。浏览器需要用户点击「接通」才能启用麦克风。来电邀请有效期为一分钟。邀请未送达时，拨号工具返回失败。
-- 主 PA 在 `im_send` 填 `voice` 时，用它生成一条 24 kHz PCM WAV，`text` 保留可读正文。pa-mobile 可录制语音消息，并可播放收到的语音附件。语音合成失败时仍送达文字。
-- 语音消息的合成和转写用可替换的 TTS / ASR 组件，在 `<dataDir>/config.json` 的 `voiceNotes.tts`、`voiceNotes.asr` 里按 `type` 选（见 [docs/elevenlabs-diy-guide.md](docs/elevenlabs-diy-guide.md) 第六节）。旧写法 `voiceNotes.apiKey`、`voiceId`、`modelId` 仍然有效，也可沿用文件中已有的 ElevenLabs 密钥和音色，或从 `ELEVENLABS_API_KEY` 读取密钥。没指定转写组件时用 ElevenLabs Scribe，并固定识别中文。
-
-给 PA 加上实时语音：边听边说，随时打断，要查要办的事交给后面的主 PA，办的时候照样聊，办好了挑个空档说给你听。
+**PA 实时全双工语音，支持流式对话、打断和任务协作。**
 
 **简体中文** · [English](README.en.md)
 
@@ -28,7 +18,15 @@
 
 </div>
 
-`pa-voice` 为 PA 加上实时语音交互：边听边说、随时打断，要查要办的事交给后面的主 PA，办理期间照样闲聊，办完后挑空档自然播报给你听。语音模型只做嘴和耳朵，人设、记忆与办事能力全部来自同一个主 PA。设计与方案比较见 [DESIGN.md](DESIGN.md)。
+在 Pipeline 模式下，接通时从主 PA 创建独立的语音分支。通话中可以直接调用子助理，挂断后将总结交给主 PA。设计与方案比较见 [DESIGN.md](DESIGN.md)。
+
+## 主 PA 来电与语音消息
+
+在 pa-app 的 `.env` 设置 `PA_VOICE_PROVIDER=pipeline` 并配置 ASR 和 TTS，或选择托管模式 `elevenlabs`。来电需要已配对且在线的 pa-mobile。通过远程隧道接听时可直接获取凭据。使用公网地址时，`PA_VOICE_PUBLIC_URL` 应是 HTTPS 站点首页，将网页及 `/ws` 转发到语音监听端口，默认 `127.0.0.1:8787`。
+
+- 主 PA 调用 `voice_call` 时，用 `reason` 作为来电缘由。在线手机收到来电，接听后打开语音通话页。浏览器需要用户点击「接通」才能启用麦克风。来电邀请有效期为一分钟。邀请未送达时，拨号工具返回失败。
+- 主 PA 在 `im_send` 填 `voice` 时，用它生成一条 24 kHz PCM WAV，`text` 保留可读正文。pa-mobile 可录制语音消息，并可播放收到的语音附件。语音合成失败时仍送达文字。
+- 语音消息的合成和转写用可替换的 TTS / ASR 组件，在 `<dataDir>/config.json` 的 `voiceNotes.tts`、`voiceNotes.asr` 里按 `type` 选（见 [docs/elevenlabs-diy-guide.md](docs/elevenlabs-diy-guide.md) 第六节）。旧写法 `voiceNotes.apiKey`、`voiceId`、`modelId` 仍然有效，也可沿用文件中已有的 ElevenLabs 密钥和音色，或从 `ELEVENLABS_API_KEY` 读取密钥。没指定转写组件时用 ElevenLabs Scribe，并固定识别中文。
 
 ## 工作区结构
 
