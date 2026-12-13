@@ -21,45 +21,64 @@ export class HotwordStore {
     this.filePath = filePath;
   }
 
-  list(): string[] {
+  private read(optional = false): { words: string[]; aliases: Record<string, string> } {
     try {
       const raw = readFileSync(this.filePath, "utf8");
       const parsed = JSON.parse(raw) as unknown;
       if (Array.isArray(parsed)) {
-        return normalizeWords(parsed.filter((item): item is string => typeof item === "string"));
+        return { words: normalizeWords(parsed), aliases: {} };
       }
       if (parsed && typeof parsed === "object" && Array.isArray((parsed as { hotwords?: unknown }).hotwords)) {
-        return normalizeWords(
-          (parsed as { hotwords: unknown[] }).hotwords.filter((item): item is string => typeof item === "string"),
-        );
+        const data = parsed as { hotwords: string[]; aliases?: Record<string, string> };
+        return { words: normalizeWords(data.hotwords), aliases: data.aliases ?? {} };
       }
-      return [];
+      return { words: [], aliases: {} };
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-        return [];
+      if (optional || (error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return { words: [], aliases: {} };
       }
       throw error;
     }
   }
 
-  set(words: string[]): string[] {
+  list(): string[] { return this.read(true).words; }
+
+  correct(text: string): string {
+    const { words, aliases } = this.read(true);
+    const replacements = new Map(Object.entries(aliases).filter(([key, word]) => key.length >= 2 && words.includes(word)));
+    for (const word of words) {
+      if (/^[a-z0-9]{3,}$/i.test(word) && /[a-z]/i.test(word)) {
+        const pattern = word.split("").join("[ .-]*");
+        text = text.replace(new RegExp("(?<![a-z0-9])" + pattern + "(?![a-z0-9])", "gi"), word);
+      }
+    }
+    if (!replacements.size) return text;
+    const pattern = [...replacements.keys()].sort((a,b) => b.length - a.length)
+      .map(word => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    return text.replace(new RegExp(pattern, "g"), match => replacements.get(match)!);
+  }
+
+  set(words: string[], aliases = this.read().aliases): string[] {
     const normalized = normalizeWords(words);
+    const entries = Object.entries(aliases).filter(([key, word]) => normalized.includes(word) && !normalized.includes(key));
+    const data = entries.length ? { hotwords: normalized, aliases: Object.fromEntries(entries) } : normalized;
     mkdirSync(dirname(this.filePath), { recursive: true });
-    writeFileSync(this.filePath, `${JSON.stringify(normalized, null, 2)}\n`, "utf8");
+    writeFileSync(this.filePath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
     return normalized;
   }
 
-  add(word: string): string[] {
+  add(word: string, misheard?: string): string[] {
     const trimmed = word.trim();
-    const current = this.list();
+    const { words: current, aliases } = this.read();
     if (!trimmed) return current;
+    if (misheard && misheard.length >= 2) return this.set([...current, trimmed], { ...aliases, [misheard]: trimmed });
     if (current.includes(trimmed)) return current;
     return this.set([...current, trimmed]);
   }
 
   remove(word: string): string[] {
     const trimmed = word.trim();
-    const current = this.list();
+    const current = this.read().words;
     if (!trimmed) return current;
     const next = current.filter((item) => item !== trimmed);
     if (next.length === current.length) return current;
@@ -85,6 +104,7 @@ export function createHotwordTool(options: HotwordToolOptions): VoiceTool {
       type: "object",
       properties: {
         word: { type: "string", description: "需要添加或移除的词汇或专有名词" },
+        misheard: { type: "string", description: "仅在用户明确纠正固定误听时填写原误听词，至少两个字，避免常用词" },
         action: { type: "string", enum: ["add", "remove"], description: "操作类型：add 添加，remove 移除" },
       },
       required: ["word", "action"],
@@ -99,7 +119,8 @@ export function createHotwordTool(options: HotwordToolOptions): VoiceTool {
         throw new Error("action 必须是 add 或 remove");
       }
 
-      const words = action === "add" ? store.add(rawWord) : store.remove(rawWord);
+      const misheard = typeof args.misheard === "string" ? args.misheard.trim() : undefined;
+      const words = action === "add" ? store.add(rawWord, misheard) : store.remove(rawWord);
 
       if (funasrUrl) {
         const endpoint = `${funasrUrl.replace(/\/+$/, "")}/hotwords`;

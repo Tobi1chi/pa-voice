@@ -7,6 +7,8 @@ import {
   createOpenAiLlmAdapter,
   createPipelineVoiceProvider,
 } from "./pipeline.ts";
+import type { SileroFrameScorer, SileroVadOptions } from "./silero-vad.ts";
+import type { SmartTurnAnalyzer } from "./smart-turn.ts";
 import type { ToolRegistry } from "./tools.ts";
 
 export interface QwenElevenLabsOptions {
@@ -31,12 +33,26 @@ export interface QwenElevenLabsOptions {
   cancelAck?: string;
   hotwords?: HotwordStore;
   tools?: ToolRegistry;
+  vadMode?: "auto" | "silero" | "energy";
+  sileroModelPath?: string;
+  sileroScorer?: SileroFrameScorer;
+  vadThreshold?: number;
+  sileroVad?: SileroVadOptions;
+  smartTurn?: boolean | SmartTurnAnalyzer;
+  smartTurnModelPath?: string;
+  smartTurnThreshold?: number;
+  smartTurnSilenceMs?: number;
+  smartTurnMaxSilenceMs?: number;
+  dataDir?: string;
+  backchannels?: string[];
+  bargeInClassifier?: (ctx: { text: string; assistantText: string }) => "interrupt" | "ignore" | Promise<"interrupt" | "ignore">;
   vadEnergyThreshold?: number;
   vadHangoverMs?: number;
   vadMinSpeechMs?: number;
   connectTimeoutMs?: number;
   fetchImpl?: typeof fetch;
   WebSocketImpl?: typeof WebSocket;
+  log?: (level: "info" | "warn" | "error", message: string) => void;
   now?: () => number;
 }
 
@@ -67,9 +83,23 @@ export function createQwenElevenLabsProvider(options: QwenElevenLabsOptions): Vo
     cancelAck: options.cancelAck,
     hotwords: options.hotwords,
     tools: options.tools,
+    vadMode: options.vadMode,
+    sileroModelPath: options.sileroModelPath,
+    sileroScorer: options.sileroScorer,
+    vadThreshold: options.vadThreshold,
+    sileroVad: options.sileroVad,
+    smartTurn: options.smartTurn,
+    smartTurnModelPath: options.smartTurnModelPath,
+    smartTurnThreshold: options.smartTurnThreshold,
+    smartTurnSilenceMs: options.smartTurnSilenceMs,
+    smartTurnMaxSilenceMs: options.smartTurnMaxSilenceMs,
+    dataDir: options.dataDir,
+    backchannels: options.backchannels,
+    bargeInClassifier: options.bargeInClassifier,
     vadEnergyThreshold: options.vadEnergyThreshold,
     vadHangoverMs: options.vadHangoverMs,
     vadMinSpeechMs: options.vadMinSpeechMs,
+    log: options.log,
     now: options.now,
   });
 }

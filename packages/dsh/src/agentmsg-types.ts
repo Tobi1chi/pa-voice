@@ -44,6 +44,13 @@ export interface UserRecipient {
 interface Receipt { accepted: boolean; duplicate: boolean; }
 
 export interface PaAgentmsg {
+  openVoice?(call: {
+    hotwords?: string[];
+    id: string; reason?: string;
+    operations: { name: string; description: string; parameters?: object }[];
+    execute(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string>;
+    background(text: string): void;
+  }): Promise<import("@pa-voice/core").VoiceBranch>;
   publish(event: ExternalEvent): Promise<Receipt>;
   userMessage(message: UserMessage): Promise<Receipt>;
   setUserRecipient(recipient: UserRecipient): () => void;

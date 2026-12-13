@@ -29,9 +29,10 @@ export function createPlayback(options: {
   outputRate: number;
   caption: (caption: CaptionView) => void;
   settled: (output: PlaybackOutput) => void;
+  heard?: (output: PlaybackOutput, heardText: string) => void;
   changed: () => void;
 }) {
-  const { store, conversationId, clock, timers, outputRate, caption, settled, changed } = options;
+  const { store, conversationId, clock, timers, outputRate, caption, settled, heard, changed } = options;
   let outputs = new Map<string, PlaybackOutput>();
   const retired = new Map<number, Map<string, PlaybackOutput>>();
   const pending = new Set<PlaybackOutput>();
@@ -102,6 +103,7 @@ export function createPlayback(options: {
     output.ended = ended;
     output.interrupted = interrupted;
     updateTurn(output);
+    heard?.(output, output.turn?.heardText ?? "");
     if (interrupted && output.peer) {
       let epoch = retired.get(output.epoch);
       if (!epoch) retired.set(output.epoch, epoch = new Map());
@@ -143,7 +145,10 @@ export function createPlayback(options: {
     },
     transcript(id: string, text: string): void {
       const output = outputs.get(id);
-      if (output) updateTurn(output, text, !output.interrupted);
+      if (output) {
+        updateTurn(output, text, !output.interrupted);
+        if (output.settled) heard?.(output, output.turn?.heardText ?? "");
+      }
     },
     done(id: string, interrupted: boolean): void {
       const output = outputs.get(id);
@@ -158,7 +163,7 @@ export function createPlayback(options: {
       updateTurn(output);
       scheduleFallback();
     },
-    report(peer: AudioPeer, event: Extract<PeerEvent, { type: "playback" }>, epoch: number): void {
+    report(peer: AudioPeer, event: Extract<PeerEvent, { type: "playback" }>, epoch: number): PlaybackOutput | undefined {
       const output = event.epoch === epoch
         ? outputs.get(event.outputId)
         : retired.get(event.epoch)?.get(event.outputId) ?? outputs.get(event.outputId);
@@ -169,8 +174,12 @@ export function createPlayback(options: {
       if (event.epoch === epoch && event.ended && output.firstFrame !== undefined && !output.settled) {
         finish(output, false, true);
         scheduleFallback();
+        if (output.done) return output;
       } else if (previous !== output.playedMs) {
         updateTurn(output, undefined, false);
+        if (output.settled && output.interrupted) {
+          heard?.(output, output.turn?.heardText ?? "");
+        }
         if (event.epoch === epoch && !output.settled) {
           output.progressAt = clock.now();
           scheduleFallback();

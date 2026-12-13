@@ -10,7 +10,8 @@
   "scripts": {
     "test": "node --test packages/*/test/*.test.ts",
     "typecheck": "tsc -p .",
-    "demo": "node packages/transport-ws/bin/demo.ts"
+    "demo": "node packages/transport-ws/bin/demo.ts",
+    "download-models": "node packages/providers/bin/download-models.ts"
   },
   "devDependencies": { "@types/node": "^24.0.0", "@types/ws": "^8.18.0", "typescript": "^5.9.0" }
 }

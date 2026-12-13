@@ -1,18 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { cleanForSpeech, createElevenLabsTtsAdapter } from "@pa-voice/providers/pipeline";
+import { cleanForSpeech, type TtsAdapter } from "@pa-voice/providers/pipeline";
 
-export async function voiceNote(directory: string, text: string, options: Parameters<typeof createElevenLabsTtsAdapter>[0], signal?: AbortSignal) {
+/** 用任意 TTS 组件合成一条语音消息（WAV）。tts 须按 outputRate 输出 PCM。 */
+export async function voiceNote(directory: string, text: string, tts: TtsAdapter, outputRate: number, signal?: AbortSignal) {
   const speech = cleanForSpeech(text);
   if (!speech || speech.length > 1000) throw new Error("语音正文须为 1 到 1000 个字符");
-  const outputRate = options.outputRate ?? 24000;
   const timeout = AbortSignal.timeout(20_000);
   const abort = signal ? AbortSignal.any([signal, timeout]) : timeout;
   abort.throwIfAborted();
   const chunks: Uint8Array[] = [];
   let failed = false;
-  const stream = createElevenLabsTtsAdapter({ ...options, outputRate }).openStream({
+  const stream = tts.openStream({
     signal: abort,
     onAudio: pcm => chunks.push(pcm),
     onError: () => { failed = true; },

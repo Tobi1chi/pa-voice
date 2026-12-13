@@ -10,6 +10,8 @@ import type {
 } from "./types.ts";
 
 interface SessionOptions {
+  openBranch?(id: string, reason: string | undefined, background: (text: string) => void): Promise<import("./types.ts").VoiceBranch>;
+  reason?: string;
   provider: VoiceProvider;
   delegator: Delegator;
   store: VoiceStore;
@@ -52,6 +54,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
   let epoch = 0;
   let peer: AudioPeer | undefined;
   let session: VoiceProviderSession | undefined;
+  let branch: ReturnType<NonNullable<SessionOptions["openBranch"]>> | undefined;
   let controller: AbortController | undefined;
   let resumeId: string | undefined;
   let providerGeneration = 0;
@@ -60,6 +63,13 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
   let opening: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
   let ended: string | undefined;
+  let farewell: string | undefined;
+  let cancelHangUp: (() => void) | undefined;
+  function keepCallOpen() {
+    farewell = undefined;
+    cancelHangUp?.();
+    cancelHangUp = undefined;
+  }
   let muted = false;
   let ducked = false;
   let explicitSpeech = false;
@@ -206,6 +216,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
   }
 
   function halt(kind: "cut" | "loss", target = peer, interrupt = true): void {
+    keepCallOpen();
     const previous = stopping;
     stopping = true;
     transition++;
@@ -230,6 +241,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
 
   function userTranscript(event: Extract<VoiceProviderEvent, { type: "user.transcript" }>): void {
     const text = event.text.trim();
+    if (text) keepCallOpen();
     const normalized = normalizedSpeech(text);
     const meaningful = Boolean(normalized && !isBackchannel(text, backchannels));
     const itemId = `provider:${event.itemId}`;
@@ -284,6 +296,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
 
   function playStart(event: Extract<VoiceProviderEvent, { type: "assistant.output.started" }>): void {
     if (inserts.shouldDrop(event.injectId)) return;
+    keepCallOpen();
     const output = playback.start(event.outputId, epoch, peer, event.injectId);
     if (output && peer) inserts.outputStarted(output);
   }
@@ -291,6 +304,9 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
   const playback = createPlayback({
     store, conversationId, clock, timers, outputRate: capabilities.outputRate,
     caption: publishCaption, changed: refresh,
+    heard(output, heardText) {
+      session?.syncAssistantOutput?.(output.id, heardText, output.interrupted);
+    },
     settled(output) {
       if (stopping) return;
       if (!playback.playing && !explicitSpeech) unduck();
@@ -318,6 +334,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
       switch (event.type) {
         case "ready": resumeId = event.resumeId ?? resumeId; break;
         case "user.speech.started":
+          keepCallOpen();
           if (explicitSpeech) {
             renewSpeechIdle();
             break;
@@ -352,6 +369,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
           break;
         case "assistant.transcript": playback.transcript(event.outputId, event.text); break;
         case "assistant.output.done":
+          if (event.hangUp && !event.interrupted && playback.isPlaying(event.outputId)) farewell = event.outputId;
           if (event.interrupted && playback.isPlaying(event.outputId)) halt("cut", peer, capabilities.bargeIn === "model");
           else playback.done(event.outputId, event.interrupted);
           break;
@@ -379,7 +397,22 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
     transition++;
     try {
       switch (event.type) {
-        case "playback": playback.report(source, event, epoch); break;
+        case "playback": {
+          const drained = playback.report(source, event, epoch);
+          if (drained && drained.id === farewell && source === peer) {
+            // Only the client's end acknowledgement can end a call. Allow the VAD to catch a last interjection.
+            const finishFarewell = () => {
+              if (ended || peer !== source || farewell !== drained.id || userTakesFloor() || playback.playing) return;
+              if (session?.hasPendingSpeech?.()) {
+                cancelHangUp = timers.after(150, finishFarewell);
+                return;
+              }
+              void close("agent-hangup");
+            };
+            cancelHangUp = timers.after(350, finishFarewell);
+          }
+          break;
+        }
         case "audio":
           if (connection === "live" && !muted) session?.sendAudio(event.pcm);
           break;
@@ -387,6 +420,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
           const text = event.text.trim();
           const key = `peer:${event.id}`;
           if (!text || userItems.has(key)) break;
+          keepCallOpen();
           const turn = recordUser(text);
           userItems.set(key, turn);
           publishCaption({ role: "user", id: `user:${turn.id}`, text, final: true });
@@ -398,6 +432,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
           break;
         }
         case "local-speech":
+          if (event.speaking) keepCallOpen();
           if (capabilities.bargeIn === "model" && event.speaking && playback.playing && !explicitSpeech) {
             duck();
             cancelDuck?.();
@@ -405,6 +440,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
           }
           break;
         case "interrupt":
+          keepCallOpen();
           inserts.blockFallback();
           if (playback.playing || inserts.hasOutput) halt("cut");
           else unduck();
@@ -487,10 +523,13 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
     let connected = false;
     let next: VoiceProviderSession;
     try {
-      const context = options.context ? await options.context.load() : { persona: "你是用户的个人助理。" };
+      branch ??= options.openBranch?.(conversationId, options.reason, text => session?.speakBackground?.(text));
+      const voice = await branch;
+      const context = !voice && options.context ? await options.context.load() : { persona: "" };
       if (ended || generation !== providerGeneration) return;
       next = await provider.connect({
-        instructions: buildInstructions(context),
+        branch: voice,
+        instructions: voice ? "" : buildInstructions(context),
         history: history(new Set(pendingText.map(({ id }) => id))).map(({ role, text }) => ({ role, text })),
         resumeId: capabilities.resume === "session-id" ? resumeId : undefined,
         signal: abort.signal,
@@ -628,7 +667,11 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
     void Promise.all([
       ...handoffs,
       safely("关闭语音连接", () => previous?.close()),
-      safely("存档通话", () => delegator.archive?.(archive)),
+      safely("存档通话", async () => {
+        if (!branch) return delegator.archive?.(archive);
+        const voice = await branch;
+        await voice.end(archive.turns.map(t => t.role + ": " + t.text + (t.interrupted ? "（被打断）" : "")).join("\n"));
+      }),
       safely("通知通话结束", () => options.onEnded?.(reason)),
     ]).then(() => resolve());
     return closing;

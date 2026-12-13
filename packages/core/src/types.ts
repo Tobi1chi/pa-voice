@@ -21,7 +21,13 @@ export interface VoiceCapabilities {
 
 export interface HistoryTurn { role: Role; text: string; }
 
+export interface VoiceBranch {
+  reply(text: string, delta: (text: string) => void, signal: AbortSignal): Promise<void | { hangUp: true }>;
+  end(transcript: string): Promise<void>;
+}
+
 export interface VoiceConnectOptions {
+  branch?: VoiceBranch;
   instructions: string;
   history: HistoryTurn[];
   resumeId?: string;
@@ -37,6 +43,8 @@ export interface VoiceProvider {
 }
 
 export interface VoiceProviderSession {
+  hasPendingSpeech?(): boolean;
+  speakBackground?(text: string): void;
   readonly resumeId?: string;
   sendAudio(pcm: Uint8Array): void;
   sendText(text: string): void;
@@ -44,6 +52,8 @@ export interface VoiceProviderSession {
   inject(update: ContextUpdate): Promise<void>;
   /** Stop current generation. Idempotent. */
   interrupt(): void;
+  /** Sync what the user actually heard of an assistant output (e.g. after interruption). */
+  syncAssistantOutput?(outputId: string, heardText: string, interrupted: boolean): void;
   setMuted(muted: boolean): void;
   close(): Promise<void>;
 }
@@ -67,7 +77,7 @@ export type VoiceProviderEvent =
   | { type: "assistant.audio"; outputId: string; pcm: Uint8Array }
   /** text is the whole output so far. */
   | { type: "assistant.transcript"; outputId: string; text: string }
-  | { type: "assistant.output.done"; outputId: string; interrupted: boolean }
+  | { type: "assistant.output.done"; outputId: string; interrupted: boolean; hangUp?: true }
   | { type: "delegation.requested"; delegationId: string; task?: string; amends?: string }
   | { type: "delegation.cancel"; delegationId?: string; hint?: string }
   | { type: "usage"; seconds?: number; inputTokens?: number; outputTokens?: number }

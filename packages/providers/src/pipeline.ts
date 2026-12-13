@@ -1,15 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
-import type {
-  ContextUpdate,
-  HistoryTurn,
-  VoiceConnectOptions,
-  VoiceProvider,
-  VoiceProviderSession,
+import {
+  defaultConfig,
+  isBackchannel as isCoreBackchannel,
+  normalizedSpeech,
+  type ContextUpdate,
+  type HistoryTurn,
+  type VoiceConnectOptions,
+  type VoiceProvider,
+  type VoiceProviderSession,
 } from "@pa-voice/core";
 import type { HotwordStore } from "./hotwords.ts";
+import { resolveModelPath } from "./models.ts";
+import { createSileroOnnxScorer, SileroVad, type SileroFrameScorer, type SileroVadOptions } from "./silero-vad.ts";
+import { createSmartTurnAnalyzer, type SmartTurnAnalyzer } from "./smart-turn.ts";
 import type { ToolRegistry } from "./tools.ts";
-import { EnergyVad, type VadOptions } from "./vad.ts";
+import { EnergyVad, type VadEvent, type VadOptions } from "./vad.ts";
 
 const DEFAULT_PLACEHOLDER = "已经交给后面去办了。先别猜结果，可以继续聊，办好了会告诉你。";
 const MAX_TOOL_ROUNDS = 6;
@@ -93,9 +99,14 @@ export function normalizeForMatch(text: string): string {
   return cleanAsrText(text).toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 }
 
-/** “嗯”“对对对”“好的”这类附和：PA 说话时听到不打断。 */
-export function isBackchannel(normalized: string): boolean {
-  return /^(?:嗯|恩|唔|啊|哦|噢|喔|呃|欸|诶|哎|对|好|是|行|哈|呵|嘿|嗯哼|没错|好的|是的|对的|可以|好吧)+$/u.test(normalized);
+const EXTRA_PIPELINE_BACKCHANNELS = ["恩", "唔", "喔", "呃", "欸", "诶", "哎", "哈", "呵", "嘿", "可以", "好吧"];
+const DEFAULT_BACKCHANNEL_SET = new Set(
+  [...defaultConfig.backchannels, ...EXTRA_PIPELINE_BACKCHANNELS].map(normalizedSpeech),
+);
+
+/** “嗯”“对对对”“好的”这类附和：复用 @pa-voice/core 统一判定，PA 说话时听到不打断。 */
+export function isBackchannel(text: string, words: Set<string> = DEFAULT_BACKCHANNEL_SET): boolean {
+  return isCoreBackchannel(cleanAsrText(text), words);
 }
 
 /** 识别出来的字大部分是 PA 刚说过的话：多半是扬声器回声。 */
@@ -139,9 +150,19 @@ export interface AccumulatedToolCall {
   arguments: string;
 }
 
+/** 一段已编码的录音（语音消息附件），格式由服务自己识别。 */
+export interface AudioFile {
+  data: Blob;
+  name: string;
+  mime: string;
+}
+
 export interface AsrAdapter {
   readonly id: string;
+  /** 16 kHz 单声道 s16le PCM。 */
   transcribe(pcm: Uint8Array, ctx: { signal: AbortSignal }): Promise<string>;
+  /** 能直接收音频文件的服务实现它；没实现时由调用方先解码成 PCM 再走 transcribe。 */
+  transcribeFile?(file: AudioFile, ctx: { signal: AbortSignal }): Promise<string>;
 }
 
 export interface LlmAdapter {
@@ -188,8 +209,40 @@ export interface PipelineProviderOptions {
   vadHangoverMs?: number;
   /** 有声部分少于这个就不送识别。 */
   vadMinSpeechMs?: number;
-  /** 其余 VAD 细节，见 vad.ts。 */
+  /** 其余能量 VAD 细节，见 vad.ts。 */
   vad?: VadOptions;
+  /**
+   * 语音端点检测模式：
+   * - `"silero"`：强制使用 Silero VAD v5 ONNX；
+   * - `"auto"`：找到 Silero ONNX 模型时自动启用 Silero VAD（+ Smart Turn），否则回退到能量 VAD；
+   * - `"energy"`：使用纯能量 VAD。
+   * 省略时：若传入了 Silero/Smart Turn 相关配置则走 Silero，否则默认 `"energy"` 保持同步兼容。
+   */
+  vadMode?: "auto" | "silero" | "energy";
+  /** Silero VAD v5 ONNX 模型路径（可选，默认自动查找 <dataDir>/models/silero_vad.onnx 或仓库 models/）。 */
+  sileroModelPath?: string;
+  /** 自定义 Silero 帧评分器（主要用于单测或自定义后端）。 */
+  sileroScorer?: SileroFrameScorer;
+  /** Silero VAD 开口概率阈值，默认 0.5。 */
+  vadThreshold?: number;
+  /** 其余 Silero VAD 细节，见 silero-vad.ts。 */
+  sileroVad?: SileroVadOptions;
+  /** 是否启用 Pipecat Smart Turn v3 语义收句，或直接传入自定义 SmartTurnAnalyzer。 */
+  smartTurn?: boolean | SmartTurnAnalyzer;
+  /** Smart Turn v3 ONNX 模型路径（可选，默认自动查找 smart-turn-v3.2-cpu.onnx）。 */
+  smartTurnModelPath?: string;
+  /** Smart Turn 完结概率阈值，默认 0.5。 */
+  smartTurnThreshold?: number;
+  /** Smart Turn 触发检测的静音时长（ms），默认 256。 */
+  smartTurnSilenceMs?: number;
+  /** Smart Turn 判未说完时最长继续等待的静音时长（ms），默认 2500。 */
+  smartTurnMaxSilenceMs?: number;
+  /** 用于解析默认模型目录 <dataDir>/models。 */
+  dataDir?: string;
+  /** 自定义附和词表（通常透传自 core 的 timing.backchannels）。 */
+  backchannels?: string[];
+  /** 可选插话分类器钩子（可接入小模型替代词表分类）。 */
+  bargeInClassifier?: (ctx: { text: string; assistantText: string }) => "interrupt" | "ignore" | Promise<"interrupt" | "ignore">;
   /**
    * PA 在说话或在想的时候，听到声音先不打断，截一小段送识别，
    * 认出真有内容才打断（默认开）。关掉就退回“一听到声音就打断”。
@@ -197,6 +250,7 @@ export interface PipelineProviderOptions {
   asrBargeIn?: boolean;
   /** 攒够多少毫秒音频做一次打断前的识别（含句首预留），默认 700。 */
   bargeInProbeMs?: number;
+  log?: (level: "info" | "warn" | "error", message: string) => void;
   now?: () => number;
 }
 
@@ -637,10 +691,28 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
     vadHangoverMs,
     vadMinSpeechMs,
     vad: vadOptions,
+    vadMode,
+    sileroModelPath,
+    sileroScorer,
+    vadThreshold,
+    sileroVad: sileroVadOptions,
+    smartTurn,
+    smartTurnModelPath,
+    smartTurnThreshold,
+    smartTurnSilenceMs,
+    smartTurnMaxSilenceMs,
+    dataDir,
+    backchannels,
+    bargeInClassifier,
     asrBargeIn = true,
     bargeInProbeMs = 700,
+    log = () => {},
     now = () => Date.now(),
   } = options;
+
+  const backchannelWords = backchannels
+    ? new Set(backchannels.map(normalizedSpeech).filter(Boolean))
+    : DEFAULT_BACKCHANNEL_SET;
 
   return {
     id,
@@ -661,35 +733,170 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
 
       let requested = false;
       let muted = false;
-      const vad = new EnergyVad({
-        // 有 ASR 二次确认时，短口令也交给识别。只靠能量时仍使用较长的开口门槛。
-        bargeInStartMs: asrBargeIn ? (vadOptions?.startMs ?? 100) : undefined,
-        ...vadOptions,
-        ...(vadEnergyThreshold === undefined ? {} : { minStartRms: vadEnergyThreshold }),
-        ...(vadHangoverMs === undefined ? {} : { hangoverMs: vadHangoverMs }),
-        ...(vadMinSpeechMs === undefined ? {} : { minSpeechMs: vadMinSpeechMs }),
-      });
+
+      // 解析 VAD（Silero VAD v5 + 可选 Smart Turn v3；未配置或模型缺失时按策略降级到 EnergyVad）
+      const wantsNeural = vadMode === "silero"
+        || vadMode === "auto"
+        || (vadMode === undefined && Boolean(
+          sileroScorer || sileroModelPath || sileroVadOptions || vadThreshold !== undefined
+          || smartTurn || smartTurnModelPath || smartTurnThreshold !== undefined,
+        ));
+
+      let sileroVad: SileroVad | undefined;
+      let ownedSileroScorer: SileroFrameScorer | undefined;
+      let ownedSmartTurn: SmartTurnAnalyzer | undefined;
+      let energyVad: EnergyVad | undefined;
+
+      if (wantsNeural) {
+        let activeSmartTurn: SmartTurnAnalyzer | undefined;
+        if (smartTurn && typeof smartTurn === "object") {
+          activeSmartTurn = smartTurn;
+        } else if (smartTurn !== false) {
+          const stPath = resolveModelPath("smart-turn", { explicitPath: smartTurnModelPath, dataDir });
+          if (stPath) {
+            try {
+              activeSmartTurn = await createSmartTurnAnalyzer({
+                modelPath: stPath,
+                threshold: smartTurnThreshold,
+              });
+              ownedSmartTurn = activeSmartTurn;
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              if (smartTurnModelPath) throw new Error(`加载 Smart Turn 模型失败：${message}`);
+              log("warn", `Smart Turn 模型加载失败，已降级为静音收句：${message}`);
+            }
+          } else if (smartTurnModelPath) {
+            throw new Error(`找不到 Smart Turn 模型文件：${smartTurnModelPath}`);
+          }
+        }
+
+        let activeScorer = sileroScorer;
+        if (!activeScorer) {
+          const modelPath = resolveModelPath("silero-vad", { explicitPath: sileroModelPath, dataDir });
+          if (modelPath) {
+            try {
+              activeScorer = await createSileroOnnxScorer({ modelPath });
+              ownedSileroScorer = activeScorer;
+            } catch (error) {
+              await ownedSmartTurn?.close?.();
+              ownedSmartTurn = undefined;
+              const message = error instanceof Error ? error.message : String(error);
+              if (vadMode === "silero" || sileroModelPath) {
+                throw new Error(`加载 Silero VAD 模型失败：${message}`);
+              }
+              log("warn", `Silero VAD 加载失败，已自动降级到能量 VAD：${message}`);
+            }
+          } else if (vadMode === "silero" || sileroModelPath) {
+            await ownedSmartTurn?.close?.();
+            ownedSmartTurn = undefined;
+            throw new Error(
+              sileroModelPath
+                ? `找不到 Silero VAD 模型文件：${sileroModelPath}`
+                : "未找到 Silero VAD 模型（silero_vad.onnx），请先运行 npm run download-models 或配置 sileroModelPath。",
+            );
+          }
+        }
+
+        if (activeScorer) {
+          sileroVad = new SileroVad(activeScorer, {
+            bargeInStartMs: asrBargeIn ? (sileroVadOptions?.startMs ?? 96) : undefined,
+            ...sileroVadOptions,
+            ...(vadThreshold === undefined ? {} : { threshold: vadThreshold }),
+            ...(vadHangoverMs === undefined ? {} : { hangoverMs: vadHangoverMs }),
+            ...(vadMinSpeechMs === undefined ? {} : { minSpeechMs: vadMinSpeechMs }),
+            ...(smartTurnSilenceMs === undefined ? {} : { smartTurnSilenceMs }),
+            ...(smartTurnMaxSilenceMs === undefined ? {} : { maxIncompleteSilenceMs: smartTurnMaxSilenceMs }),
+            ...(activeSmartTurn ? { smartTurn: activeSmartTurn } : {}),
+          });
+          log("info", activeSmartTurn ? "语音端点检测：Silero VAD v5 + Smart Turn v3" : "语音端点检测：Silero VAD v5");
+        } else {
+          await ownedSmartTurn?.close?.();
+          ownedSmartTurn = undefined;
+          log("info", "语音端点检测：未找到 Silero 模型，已降级为能量 VAD");
+        }
+      }
+
+      if (!sileroVad) {
+        energyVad = new EnergyVad({
+          // 有 ASR 二次确认时，短口令也交给识别。只靠能量时仍使用较长的开口门槛。
+          bargeInStartMs: asrBargeIn ? (vadOptions?.startMs ?? 100) : undefined,
+          ...vadOptions,
+          ...(vadEnergyThreshold === undefined ? {} : { minStartRms: vadEnergyThreshold }),
+          ...(vadHangoverMs === undefined ? {} : { hangoverMs: vadHangoverMs }),
+          ...(vadMinSpeechMs === undefined ? {} : { minSpeechMs: vadMinSpeechMs }),
+        });
+      }
+
+      const vadCurrentMs = () => (sileroVad ? sileroVad.currentMs : energyVad!.currentMs);
+      const vadHasMinimumSpeech = () => (sileroVad ? sileroVad.hasMinimumSpeech : energyVad!.hasMinimumSpeech);
+      const vadCurrentAudio = () => (sileroVad ? sileroVad.currentAudio() : energyVad!.currentAudio());
+      const vadReset = () => {
+        if (sileroVad) sileroVad.reset();
+        else energyVad!.reset();
+      };
+
+      let vadGeneration = 0;
+      let vadQueue: Promise<void> = Promise.resolve();
       let speechStartMs = 0;
       /** 当前这句话：gated 表示开口时 PA 正忙，要等识别结果才决定打不打断。 */
       let utterance: { id: number; gated: boolean; confirmed: boolean; probing: boolean; probes: number; startMs: number } | undefined;
       let utteranceSeq = 0;
-      /** PA 最近说过的话，用来认出“麦克风收进了 PA 自己的回声”。 */
-      let pastAssistantText = "";
+      /** 按 outputId 维护 PA 最近播出的文字，支持被打断后回填真实听到的内容以准确识别回声。 */
+      const pastAssistantEntries: Array<{ outputId: string; text: string }> = [];
       // 估计 PA 的声音在用户那边播到什么时候（TTS 比实时快，音频会在浏览器里排队）。
       let playbackUntilMs = 0;
       let turnCounter = 0;
+
+      interface OutputRecord {
+        outputId: string;
+        userMessage: ChatMessage;
+        assistantMessage?: ChatMessage;
+        committed: boolean;
+        interrupted: boolean;
+      }
+      const outputRecords = new Map<string, OutputRecord>();
 
       let activeAbort: AbortController | undefined;
       let activeTtsStream: TtsStream | undefined;
       let activeOutputId: string | undefined;
       let activeOutputText = "";
       let turnQueue: Promise<void> = Promise.resolve();
+      let recognitionQueue: Promise<void> = Promise.resolve();
+      const asrLifetime = new AbortController();
+      const fragments: string[] = [];
+      let recognizing = 0;
 
       const conversationMessages: ChatMessage[] = history.slice(-20).map((turn: HistoryTurn) => ({
         role: turn.role,
         content: turn.text,
       }));
       const injectedNotes: string[] = [];
+
+      function trimConversationMessages(): void {
+        while (conversationMessages.length > 40) conversationMessages.shift();
+      }
+
+      function upsertPastAssistant(outputId: string, text: string): void {
+        const existing = pastAssistantEntries.find((entry) => entry.outputId === outputId);
+        if (existing) {
+          existing.text = text;
+        } else {
+          pastAssistantEntries.push({ outputId, text });
+          while (pastAssistantEntries.length > 12) pastAssistantEntries.shift();
+        }
+      }
+
+      function recentAssistantText(): string {
+        return `${pastAssistantEntries.map((entry) => entry.text).join("")}${activeOutputText}`.slice(-300);
+      }
+
+      function rememberOutputRecord(record: OutputRecord): void {
+        outputRecords.set(record.outputId, record);
+        while (outputRecords.size > 24) {
+          const oldest = outputRecords.keys().next().value;
+          if (oldest !== undefined) outputRecords.delete(oldest);
+        }
+      }
 
       function buildSystemPrompt(): string {
         const parts = [instructions, VOICE_OUTPUT_RULES];
@@ -699,21 +906,31 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         return parts.join("\n\n");
       }
 
-      function ensureOutputStarted(injectId?: string): string {
+      function ensureOutputStarted(userMessage: ChatMessage, injectId?: string): string {
         if (activeOutputId) return activeOutputId;
         activeOutputId = randomUUID();
         activeOutputText = "";
+        rememberOutputRecord({
+          outputId: activeOutputId,
+          userMessage,
+          committed: false,
+          interrupted: false,
+        });
         onEvent({ type: "assistant.output.started", outputId: activeOutputId, injectId });
         return activeOutputId;
       }
 
-      function finishOutput(interrupted: boolean): void {
+      function finishOutput(interrupted: boolean, hangUp = false): void {
         if (!activeOutputId) return;
         const outputId = activeOutputId;
+        const generated = activeOutputText;
         activeOutputId = undefined;
-        pastAssistantText = `${pastAssistantText}${activeOutputText}`.slice(-300);
         activeOutputText = "";
-        onEvent({ type: "assistant.output.done", outputId, interrupted });
+        const record = outputRecords.get(outputId);
+        if (!record?.interrupted) {
+          upsertPastAssistant(outputId, generated);
+        }
+        onEvent({ type: "assistant.output.done", outputId, interrupted, ...(hangUp && { hangUp: true as const }) });
       }
 
       async function executeToolCall(call: AccumulatedToolCall, turnSignal: AbortSignal): Promise<string> {
@@ -741,16 +958,18 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         return `未注册工具 ${call.name}，请改用 delegate_to_pa 交给后台主助理处理。`;
       }
 
-      async function runTurn(userPrompt: string, injectId?: string): Promise<void> {
+      async function runTurn(userPrompt: string, injectId?: string, background?: string): Promise<void> {
         if (requested) return;
         const abort = new AbortController();
         activeAbort = abort;
         const turnSignal = abort.signal;
+        const userMessage: ChatMessage = { role: "user", content: userPrompt };
 
-        const workingMessages: ChatMessage[] = [
+        const branch = connectOptions.branch;
+        const workingMessages: ChatMessage[] = branch ? [] : [
           { role: "system", content: buildSystemPrompt() },
           ...conversationMessages,
-          { role: "user", content: userPrompt },
+          userMessage,
         ];
 
         let sentenceBuffer = "";
@@ -758,8 +977,10 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         let roundHadSpeech = false;
         let ttsUsed = false;
         let ttsEnded = false;
+        let ttsFailed = false;
+        let hangUp = false;
         let turnOutputId: string | undefined;
-        const toolDefs = buildToolDefinitions(tools);
+        const toolDefs = branch ? [] : buildToolDefinitions(tools);
 
         // 一开轮就把 TTS 连上：连接、鉴权和 LLM 思考同时进行，第一句字到了直接合成。
         // 这一轮如果最后没说话，finally 里会把它关掉。
@@ -773,6 +994,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
             }
           },
           onError: (message) => {
+            ttsFailed = true;
             if (!turnSignal.aborted && !requested) {
               onEvent({ type: "error", code: "tts_ws_error", message, fatal: false });
             }
@@ -783,7 +1005,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         const speak = (raw: string) => {
           const segment = cleanForSpeech(raw);
           if (!segment || !hasSpeakableText(segment)) return;
-          turnOutputId = ensureOutputStarted(injectId);
+          turnOutputId = ensureOutputStarted(userMessage, injectId);
           ttsStream.sendText(segment);
           ttsUsed = true;
           roundHadSpeech = true;
@@ -794,7 +1016,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
 
         /** 不经过 LLM 的固定说法（比如委派时的应答）：字幕和语音一起出。 */
         const speakCanned = (text: string) => {
-          turnOutputId = ensureOutputStarted(injectId);
+          turnOutputId = ensureOutputStarted(userMessage, injectId);
           activeOutputText += text;
           onEvent({ type: "assistant.transcript", outputId: turnOutputId, text: activeOutputText });
           speak(text);
@@ -826,28 +1048,61 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
             await ttsStream.waitDone();
           }
           if (!turnSignal.aborted && !requested) {
-            conversationMessages.push({ role: "user", content: userPrompt });
-            if (activeOutputText.trim()) {
-              conversationMessages.push({ role: "assistant", content: activeOutputText });
+            const record = turnOutputId ? outputRecords.get(turnOutputId) : undefined;
+            if (record) {
+              if (!record.committed) {
+                conversationMessages.push(record.userMessage);
+                record.committed = true;
+              }
+              if (!record.interrupted && activeOutputText.trim()) {
+                if (record.assistantMessage) {
+                  record.assistantMessage.content = activeOutputText;
+                } else {
+                  record.assistantMessage = { role: "assistant", content: activeOutputText };
+                  const idx = conversationMessages.indexOf(record.userMessage);
+                  if (idx >= 0) conversationMessages.splice(idx + 1, 0, record.assistantMessage);
+                  else conversationMessages.push(record.assistantMessage);
+                }
+              }
+              trimConversationMessages();
+            } else {
+              conversationMessages.push(userMessage);
+              if (activeOutputText.trim()) {
+                conversationMessages.push({ role: "assistant", content: activeOutputText });
+              }
+              trimConversationMessages();
             }
-            finishOutput(false);
+            finishOutput(false, hangUp && !ttsFailed);
           }
         };
 
+        const emit = (delta: string) => {
+          if (turnSignal.aborted || requested) return;
+          const outputId = ensureOutputStarted(userMessage, injectId);
+          turnOutputId = outputId;
+          activeOutputText += delta;
+          onEvent({ type: "assistant.transcript", outputId, text: activeOutputText });
+          sentenceBuffer += delta;
+          flushSentences(false);
+        };
         try {
+          if (branch) {
+            if (background) emit(background);
+            else {
+              const prompt = [...injectedNotes.splice(0), userPrompt].join("\n");
+              const result = await branch.reply(prompt, emit, turnSignal);
+              hangUp = !!result?.hangUp && !injectId;
+              if (hangUp && !spokenSegments && !hasSpeakableText(cleanForSpeech(sentenceBuffer))) emit("再见。");
+            }
+            if (!turnSignal.aborted && !requested) await completeTurn();
+            return;
+          }
           for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
             if (turnSignal.aborted || requested) return;
 
             const result = await llm.chatStream(
               { messages: workingMessages, tools: toolDefs, signal: turnSignal },
-              (delta) => {
-                if (turnSignal.aborted || requested) return;
-                const outputId = ensureOutputStarted(injectId);
-                activeOutputText += delta;
-                onEvent({ type: "assistant.transcript", outputId, text: activeOutputText });
-                sentenceBuffer += delta;
-                flushSentences(false);
-              },
+              emit,
             );
 
             if (turnSignal.aborted || requested) return;
@@ -902,28 +1157,12 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         }
       }
 
-      async function handleUtterance(pcm: Buffer, startMs: number, stopMs: number): Promise<void> {
-        if (requested) return;
-        const asrAbort = new AbortController();
-        activeAbort = asrAbort;
-        try {
-          const text = await asr.transcribe(pcm, { signal: asrAbort.signal });
-          if (!text || asrAbort.signal.aborted || requested) return;
-          await handleTranscript(text, startMs, stopMs);
-        } catch (error) {
-          if (asrAbort.signal.aborted || requested) return;
-          const message = error instanceof Error ? error.message : String(error);
-          onEvent({ type: "error", code: "asr_error", message, fatal: false });
-        } finally {
-          if (activeAbort === asrAbort) activeAbort = undefined;
-        }
-      }
-
-      async function handleTranscript(text: string, startMs: number, stopMs: number): Promise<void> {
-        if (requested) return;
-        turnCounter += 1;
-        onEvent({ type: "user.transcript", itemId: `u-${turnCounter}`, text, final: true, startMs, endMs: stopMs });
-        await runTurn(text);
+      function flushSpeech() {
+        if (!fragments.length || recognizing || utterance || requested) return;
+        enqueue(async () => {
+          if (!fragments.length || recognizing || utterance || requested) return;
+          await runTurn(fragments.splice(0).join("\n"));
+        });
       }
 
       /** 真的开口了：停掉 PA，告诉上层用户在说话。 */
@@ -934,12 +1173,21 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         onEvent({ type: "user.speech.started", atMs });
       }
 
-      function classifyBargeIn(rawText: string): "interrupt" | "ignore" {
-        const text = normalizeForMatch(rawText);
+      async function classifyBargeIn(rawText: string): Promise<"interrupt" | "ignore"> {
+        const cleaned = cleanAsrText(rawText);
+        const text = normalizeForMatch(cleaned);
         if (!text) return "ignore";
-        if (isEcho(text, normalizeForMatch(`${pastAssistantText}${activeOutputText}`))) return "ignore";
+        const assistantText = recentAssistantText();
+        if (isEcho(text, normalizeForMatch(assistantText))) return "ignore";
+        if (bargeInClassifier) {
+          try {
+            return await bargeInClassifier({ text: cleaned, assistantText });
+          } catch {
+            // 分类器出错时退回默认词表判定
+          }
+        }
         // 这段音频是在 PA 忙时收到的，识别结果晚到也按附和处理。
-        if (isBackchannel(text)) return "ignore";
+        if (isBackchannel(cleaned, backchannelWords)) return "ignore";
         return "interrupt";
       }
 
@@ -947,76 +1195,115 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
       function probe(current: NonNullable<typeof utterance>): void {
         current.probing = true;
         current.probes += 1;
-        const audio = vad.currentAudio();
+        const audio = vadCurrentAudio();
         asr.transcribe(audio, { signal: AbortSignal.timeout(4000) })
-          .then((text) => {
-            current.probing = false;
+          .then(async (text) => {
             if (requested || utterance !== current || current.confirmed) return;
-            if (classifyBargeIn(text) === "interrupt") {
+            if ((await classifyBargeIn(text)) === "interrupt") {
+              if (requested || utterance !== current || current.confirmed) return;
               current.confirmed = true;
               beginUserSpeech(current.startMs);
             }
           })
-          .catch(() => {
+          .catch(() => {})
+          .finally(() => {
             current.probing = false;
           });
       }
 
-      /** PA 忙时开口、到说完都没确认的一句：整句识别后再决定是打断还是忽略。 */
-      async function settleGated(current: NonNullable<typeof utterance>, pcm: Buffer, stopMs: number): Promise<void> {
-        let text = "";
-        try {
-          text = await asr.transcribe(pcm, { signal: AbortSignal.timeout(8000) });
-        } catch (error) {
+      // Start ASR immediately; commit final transcripts in capture order, independently of TTS cancellation.
+      function recognize(pcm: Buffer, startMs: number, stopMs: number, gated: boolean) {
+        recognizing++;
+        const result = asr.transcribe(pcm, { signal: AbortSignal.any([asrLifetime.signal, AbortSignal.timeout(8000)]) })
+          .then(text => ({ text }), error => ({ error }));
+        recognitionQueue = recognitionQueue.then(async () => {
+          const value = await result;
           if (requested) return;
-          const message = error instanceof Error ? error.message : String(error);
-          onEvent({ type: "error", code: "asr_error", message, fatal: false });
-          return;
-        }
-        if (requested || !text) return;
-        if (classifyBargeIn(text) === "ignore") return;
-        beginUserSpeech(current.startMs);
-        onEvent({ type: "user.speech.stopped", atMs: stopMs });
-        enqueue(() => handleTranscript(text, current.startMs, stopMs));
+          if ("error" in value) throw value.error;
+          const text = hotwords?.correct(value.text) ?? value.text;
+          if (!text.trim()) return;
+          if (gated) {
+            if (await classifyBargeIn(text) === "ignore" || requested) return;
+            if (!utterance || (utterance.gated && !utterance.confirmed)) {
+              beginUserSpeech(startMs);
+              onEvent({ type: "user.speech.stopped", atMs: stopMs });
+            }
+          }
+          fragments.push(text);
+          onEvent({ type: "user.transcript", itemId: `u-${++turnCounter}`, text, final: true, startMs, endMs: stopMs });
+        }).catch(error => {
+          if (!requested) onEvent({ type: "error", code: "asr_error", message: String(error), fatal: false });
+        }).finally(() => {
+          recognizing--;
+          flushSpeech();
+        });
       }
 
       function enqueue(fn: () => Promise<void>): void {
         turnQueue = turnQueue.then(fn, fn);
       }
 
+      function handleVadEvents(events: VadEvent[], t: number, busy: boolean): void {
+        for (const event of events) {
+          if (event.type === "start") {
+            utteranceSeq += 1;
+            utterance = { id: utteranceSeq, gated: asrBargeIn && busy, confirmed: false, probing: false, probes: 0, startMs: t };
+            if (!utterance.gated) beginUserSpeech(t);
+            continue;
+          }
+          const current = utterance;
+          utterance = undefined;
+          if (!current || !current.gated || current.confirmed) {
+            const startMs = current?.startMs ?? speechStartMs;
+            onEvent({ type: "user.speech.stopped", atMs: t });
+            if (event.accepted) recognize(event.pcm, startMs, t, false);
+          } else if (event.accepted) {
+            recognize(event.pcm, current.startMs, t, true);
+          }
+          flushSpeech();
+        }
+        const current = utterance;
+        if (current?.gated && !current.confirmed && !current.probing && current.probes < 4 &&
+            vadHasMinimumSpeech() && vadCurrentMs() >= bargeInProbeMs * (current.probes + 1)) {
+          probe(current);
+        }
+      }
+
       const session: VoiceProviderSession = {
+        hasPendingSpeech: () => !!utterance || recognizing > 0 || fragments.length > 0,
         get resumeId() {
           return resumeId;
         },
         sendAudio(pcm) {
           if (muted || requested || pcm.byteLength === 0) return;
-          const t = now();
-          // PA 还在出声（或刚停 300 ms 内）时，VAD 用更严的开口标准，少把回声当成人声。
-          const assistantPlaying = Boolean(activeOutputId) || t < playbackUntilMs + 300;
-          // PA 在说或在想：先不打断，等识别结果。
-          const busy = assistantPlaying || Boolean(activeAbort);
-          for (const event of vad.push(pcm, assistantPlaying)) {
-            if (event.type === "start") {
-              utteranceSeq += 1;
-              utterance = { id: utteranceSeq, gated: asrBargeIn && busy, confirmed: false, probing: false, probes: 0, startMs: t };
-              if (!utterance.gated) beginUserSpeech(t);
-              continue;
-            }
-            const current = utterance;
-            utterance = undefined;
-            if (!current || !current.gated || current.confirmed) {
-              const startMs = current?.startMs ?? speechStartMs;
-              onEvent({ type: "user.speech.stopped", atMs: t });
-              if (event.accepted) enqueue(() => handleUtterance(event.pcm, startMs, t));
-            } else if (event.accepted) {
-              void settleGated(current, event.pcm, t);
-            }
+          if (energyVad) {
+            const t = now();
+            // PA 还在出声（或刚停 300 ms 内）时，VAD 用更严的开口标准，少把回声当成人声。
+            const assistantPlaying = Boolean(activeOutputId) || t < playbackUntilMs + 300;
+            // PA 在说或在想：先不打断，等识别结果。
+            const busy = assistantPlaying || Boolean(activeAbort);
+            handleVadEvents(energyVad.push(pcm, assistantPlaying), t, busy);
+            return;
           }
-          const current = utterance;
-          if (current?.gated && !current.confirmed && !current.probing && current.probes < 4 &&
-              vad.hasMinimumSpeech && vad.currentMs >= bargeInProbeMs * (current.probes + 1)) {
-            probe(current);
-          }
+          const chunk = Uint8Array.from(pcm);
+          const generation = vadGeneration;
+          vadQueue = vadQueue.then(async () => {
+            if (muted || requested || generation !== vadGeneration || !sileroVad) return;
+            const t = now();
+            const assistantPlaying = Boolean(activeOutputId) || t < playbackUntilMs + 300;
+            const busy = assistantPlaying || Boolean(activeAbort);
+            const events = await sileroVad.push(chunk, assistantPlaying);
+            if (muted || requested || generation !== vadGeneration) return;
+            handleVadEvents(events, t, busy);
+          }).catch((error) => {
+            if (!requested) {
+              const message = error instanceof Error ? error.message : String(error);
+              onEvent({ type: "error", code: "vad_error", message, fatal: false });
+            }
+          });
+        },
+        speakBackground(text) {
+          if (!requested) enqueue(() => runTurn("", undefined, text));
         },
         sendText(text) {
           if (requested || !text.trim()) return;
@@ -1044,12 +1331,42 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
           playbackUntilMs = 0;
           finishOutput(true);
         },
+        syncAssistantOutput(outputId, heardText, interrupted) {
+          const record = outputRecords.get(outputId);
+          if (!record) return;
+          upsertPastAssistant(outputId, heardText);
+          if (!interrupted) return;
+          record.interrupted = true;
+          if (!record.committed) {
+            conversationMessages.push(record.userMessage);
+            record.committed = true;
+          }
+          const trimmed = heardText.trim();
+          if (trimmed) {
+            const content = `${trimmed}（说到这里被打断）`;
+            if (record.assistantMessage) {
+              record.assistantMessage.content = content;
+            } else {
+              record.assistantMessage = { role: "assistant", content };
+              const idx = conversationMessages.indexOf(record.userMessage);
+              if (idx >= 0) conversationMessages.splice(idx + 1, 0, record.assistantMessage);
+              else conversationMessages.push(record.assistantMessage);
+            }
+          } else if (record.assistantMessage) {
+            const idx = conversationMessages.indexOf(record.assistantMessage);
+            if (idx >= 0) conversationMessages.splice(idx, 1);
+            record.assistantMessage = undefined;
+          }
+          trimConversationMessages();
+        },
         setMuted(value) {
           muted = value;
           if (muted) {
+            vadGeneration += 1;
             const current = utterance;
-            vad.reset();
+            vadReset();
             utterance = undefined;
+            flushSpeech();
             if (current && (!current.gated || current.confirmed)) {
               onEvent({ type: "user.speech.stopped", atMs: now() });
             }
@@ -1058,10 +1375,16 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         close() {
           if (requested) return closed.promise;
           requested = true;
+          asrLifetime.abort();
+          vadGeneration += 1;
           signal?.removeEventListener("abort", abortListener);
           session.interrupt();
           onEvent({ type: "closed", reason: "requested" });
-          closed.resolve();
+          void vadQueue.finally(async () => {
+            await ownedSileroScorer?.close?.().catch(() => {});
+            await ownedSmartTurn?.close?.().catch(() => {});
+            closed.resolve();
+          });
           return closed.promise;
         },
       };

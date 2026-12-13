@@ -252,15 +252,59 @@ DSH 插件会自动读取 `<dataDir>/hotwords.json` 并内置注册 `update_asr_
 - 延迟优化：
   - 每一轮一开始就把 TTS 连上，和 LLM 思考同时进行；这一轮没说话就自动关掉。
   - 模型只调用了 `delegate_to_pa` / `cancel_task` 时，不再问第二轮 LLM，当场说一句应答。应答可以用 `"delegationAck"`、`"cancelAck"` 按人设改写，比如 `"好呀，人家这就去看看。"`。模型自己先说了话的话，就不再加这句。
-- 语音检测（VAD，见 `packages/providers/src/vad.ts`）：阈值跟着背景噪声自动调整，开口时会带上前 300 ms 的音频，句尾静音默认 700 ms 后收句。PA 播放时使用更高的能量阈值，累计有声部分达到 `vadMinSpeechMs` 后才送 FunASR 确认是否抢话。可在 `qwenElevenlabs` 里调整以下参数。
-  - `vadEnergyThreshold`：开口阈值下限，默认 220。总漏听就调低，总被杂音打断就调高。
-  - `vadHangoverMs`：句尾静音多久收句，默认 700。
-  - `vadMinSpeechMs`：有声部分少于多少毫秒就不送识别，默认 150。
+- 语音检测与轮次判断（Silero VAD v5 + Smart Turn v3，见 `packages/providers/src/silero-vad.ts`、`smart-turn.ts`、`vad.ts`）：
+  - 先运行 `npm run download-models` 下载本地 ONNX 模型（`silero_vad.onnx` 约 2.1 MB，`smart-turn-v3.2-cpu.onnx` 约 8.3 MB，默认放在仓库 `models/` 或 `<dataDir>/models/`）。
+  - DSH 插件默认 `vadMode: "auto"` 且 `smartTurn: true`：找到模型时自动启用 **Silero VAD v5 + Pipecat Smart Turn v3**（停顿 256 ms 即由 Smart Turn 判断是否说完；若判定未说完则继续等待最长 2500 ms；模型未下载时自动降级为自适应能量 VAD）。
+  - 可在 `qwenElevenlabs` 里调整以下参数：
+    - `vadMode`：`"auto"`（默认） / `"silero"`（强制要求 Silero 模型） / `"energy"`（纯能量 VAD）。
+    - `sileroModelPath` / `smartTurnModelPath`：自定义 ONNX 模型路径。
+    - `vadThreshold`：Silero 人声开口概率阈值，默认 `0.5`。
+    - `smartTurn`：是否启用 Smart Turn 语义收句，默认 `true`。
+    - `smartTurnThreshold`：Smart Turn 判定说完的概率阈值，默认 `0.5`。
+    - `smartTurnSilenceMs`：触发 Smart Turn 检查的停顿时长，默认 `256` ms。
+    - `smartTurnMaxSilenceMs`：Smart Turn 判未说完时最长兜底等待时长，默认 `2500` ms。
+    - `vadEnergyThreshold`：能量 VAD 开口阈值下限，默认 220（仅在能量 VAD 模式下生效）。
+    - `vadHangoverMs`：未启用 Smart Turn 时的句尾静音收句时长，默认 700。
+    - `vadMinSpeechMs`：有声部分少于多少毫秒就不送识别，默认 150/160。
 - 语音里说“记住某某这个词”会同步给 FunASR（`POST /hotwords`，`{"action":"set","words":[...]}`）。
-- Provider 名字 `qwen-elevenlabs` 和配置段 `qwenElevenlabs` 是历史名字，为了不破坏现有配置先没改。
+- Provider 名字 `qwen-elevenlabs` 和配置段 `qwenElevenlabs` 是历史名字，为了不破坏现有配置先没改。新配置建议改用下一节的 `pipeline`，可以分别换 ASR 和 TTS。
 - TTS 相关项都可选，默认值和官方 ElevenLabs Agent（昔涟、流萤）后台配置一致：`eleven_v4`、`zh`、stability `0.38`、similarity `0.8`。
   - `eleven_v3*` / `eleven_v4*` 只能走 **text-to-dialogue** WebSocket（`/v1/text-to-dialogue/stream-input`），旧的 text-to-speech stream-input 会直接返回 `unsupported_model`。适配器按模型名自动选端点。
   - 要更低首包延迟可以改成 `eleven_v4_turbo`（实测首包约 0.7 秒，`eleven_v4` 约 1.4 秒）。
   - 仍可用 `eleven_flash_v2_5`，会走旧端点并带上 `language_code`；不带语言码时克隆音色读中文容易带口音。
 - 自建流程会在系统提示词后自动加一段“语音输出要求”（不用 Markdown/表情/动作描写、数字写成中文读法），作用相当于官方 Agent 的 `text_normalisation_type: system_prompt`；送进 TTS 前还会再清理一遍 Markdown、表情和波浪号。屏幕上的字幕保留原文。
 - `<dataDir>/tools.json` 中的 DIY 工具、`update_asr_hotword`、`delegate_to_pa` 与 `cancel_task` 会自动注入到 Qwen 的 `tools` 参数中，无需额外在外部后台手动配置。
+
+## 六、`pipeline`：ASR / TTS 可替换的自建流水线
+
+`provider` 设为 `"pipeline"` 时，识别和合成各自按 `type` 从注册表里选，不再写死 FunASR + ElevenLabs。LLM 和 VAD、Smart Turn 等调节项与上一节相同（直接写在 `pipeline` 段里）。
+
+```json
+{
+  "pipeline": {
+    "asr": { "type": "funasr", "url": "http://192.168.5.25:8790" },
+    "tts": { "type": "elevenlabs", "apiKey": "sk_xxx", "voiceId": "voice_xxx", "modelId": "eleven_v4", "languageCode": "zh" },
+    "llm": { "apiKey": "sk-xxx", "model": "gpt-6.1-terra" },
+    "vadMode": "auto"
+  },
+  "voiceNotes": {
+    "asr": { "type": "elevenlabs", "apiKey": "sk_xxx", "languageCode": "zho" },
+    "tts": { "type": "elevenlabs", "apiKey": "sk_xxx", "voiceId": "voice_xxx", "modelId": "eleven_v4_turbo" }
+  }
+}
+```
+
+内置类型：
+
+| 组件 | `type` | 字段 |
+| --- | --- | --- |
+| ASR | `funasr` | `url` |
+| ASR | `elevenlabs`（Scribe） | `apiKey`，可选 `modelId`（默认 `scribe_v2`）、`languageCode`（默认 `zho`）、`baseUrl` |
+| TTS | `elevenlabs` | `apiKey`、`voiceId`，可选 `modelId`、`languageCode`、`stability`、`similarity`、`speed`、`baseUrl` |
+
+- 字段填错或缺项时，日志会直接说哪一项有问题，比如「ASR funasr 的 url 没有填写」。
+- Scribe 一定会带语言码：不带时它自己猜语言，短句中文常被猜成别的语言。要识别其它语言就把 `languageCode` 改成对应的 ISO-639 代码。
+- 语音消息（主 PA 发的语音、手机发来的语音转文字）也走同一套组件：
+  - 合成：`voiceNotes.tts` → 旧的 `voiceNotes.apiKey`/`voiceId` → `pipeline.tts` → 其它段里的 ElevenLabs 密钥和音色。
+  - 转写：`voiceNotes.asr` → 能找到 ElevenLabs 密钥时用 Scribe → `pipeline.asr`。只认 PCM 的服务（比如 FunASR）会先用 ffmpeg 把录音解成 16 kHz。
+- 其它插件可以通过 `paVoice.asr.register(type, factory)` / `paVoice.tts.register(type, factory)` 加新的服务，工厂收到 `SpeechOptions`（带校验的字段读取）和运行时参数（如 TTS 采样率）。实现见 `packages/providers/src/speech.ts`。注意流水线在插件启动时按配置创建，注册要在那之前完成。

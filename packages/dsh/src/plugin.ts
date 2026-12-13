@@ -10,12 +10,21 @@ import type { DeliveryResult, PaContextSource, PeerHello, UserDelivery, VoicePro
 import { createElevenLabsAgentProvider } from "@pa-voice/providers/elevenlabs";
 import { createFakeProvider } from "@pa-voice/providers/fake";
 import { createHotwordTool, HotwordStore } from "@pa-voice/providers/hotwords";
-import { createQwenElevenLabsProvider } from "@pa-voice/providers/qwen-elevenlabs";
+import { createOpenAiLlmAdapter, createPipelineVoiceProvider } from "@pa-voice/providers/pipeline";
 import { createProviderRegistry, type VoiceProviderRegistry } from "@pa-voice/providers/registry";
 import { createSeeduplexProvider } from "@pa-voice/providers/seeduplex";
+import {
+  createAsrRegistry,
+  createTtsRegistry,
+  readSpeechSpec,
+  type AsrRegistry,
+  type SpeechSpec,
+  type TtsRegistry,
+} from "@pa-voice/providers/speech";
 import { createToolRegistry, loadToolSpecsFromFile, type VoiceTool } from "@pa-voice/providers/tools";
 import { createWsTransport, loadOrCreateTokenIn } from "@pa-voice/transport-ws";
 import { createAgentmsgDelegator, isVoiceHandoff } from "./agentmsg-delegator.ts";
+import { decodeToPcm16k } from "./audio-decode.ts";
 import type { PaAgentmsg } from "./agentmsg-types.ts";
 import { createSessionDelegator, recentSessionTurns } from "./session-delegator.ts";
 import { voiceNote } from "./voice-note.ts";
@@ -28,9 +37,14 @@ export interface PaVoice {
   readonly url: string | undefined;
   readonly webCallAvailable: boolean;
   readonly providers: VoiceProviderRegistry;
+  /** 可替换的识别组件，配置里按 type 选用；别的插件可以注册新类型。 */
+  readonly asr: AsrRegistry;
+  /** 可替换的合成组件，配置里按 type 选用；别的插件可以注册新类型。 */
+  readonly tts: TtsRegistry;
   deliver(delivery: UserDelivery): Promise<DeliveryResult>;
   callUser(key: string, reason: string, tone?: "urgent" | "gentle", checkIn?: CheckIn): Promise<boolean>;
   startAppCall(): string | undefined;
+  startRemoteAppCall(): { url: string } | { error: "busy" | "unavailable" };
   startWebCall(): string | undefined;
   synthesizeNote(text: string, signal?: AbortSignal): ReturnType<typeof voiceNote>;
 }
@@ -38,7 +52,7 @@ export interface PaVoice {
 interface CheckIn { opener?: string; questions?: string[] }
 
 interface AppCalls {
-  ring(offer: CheckIn & { key: string; text: string; expiresAt: number; tone?: "urgent" | "gentle"; accept(): string | undefined; decline(): void }): Promise<boolean>;
+  ring(offer: CheckIn & { key: string; text: string; expiresAt: number; tone?: "urgent" | "gentle"; remoteOnly?: boolean; accept(remote: boolean): string | undefined; decline(): void }): Promise<boolean>;
 }
 
 declare module "@deepseek-ai/cordis" {
@@ -154,74 +168,106 @@ function unitNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : undefined;
 }
 
-function loadQwenElevenLabs(directory: string, warn: (message: string) => void): {
-  llmApiKey: string;
-  llmBaseUrl?: string;
-  llmModel?: string;
-  funasrUrl: string;
-  elevenlabsApiKey: string;
-  elevenlabsVoiceId: string;
-  elevenlabsModelId?: string;
-  elevenlabsLanguageCode?: string;
-  elevenlabsStability?: number;
-  elevenlabsSimilarity?: number;
-  elevenlabsBaseUrl?: string;
+/** 自建流水线（ASR + LLM + TTS）的设置。asr / tts 交给注册表按 type 创建。 */
+interface PipelineSettings {
+  asr: SpeechSpec;
+  tts: SpeechSpec;
+  llm: { apiKey: string; baseUrl?: string; model?: string };
+  tuning: PipelineTuning;
+}
+
+interface PipelineTuning {
   delegationAck?: string;
   cancelAck?: string;
+  vadMode: "auto" | "silero" | "energy";
+  sileroModelPath?: string;
+  vadThreshold?: number;
+  smartTurn: boolean;
+  smartTurnModelPath?: string;
+  smartTurnThreshold?: number;
+  smartTurnSilenceMs?: number;
+  smartTurnMaxSilenceMs?: number;
   vadEnergyThreshold?: number;
   vadHangoverMs?: number;
   vadMinSpeechMs?: number;
-} | undefined {
-  const config = readPrivateConfigJson(directory, "Qwen+ElevenLabs 语音", warn) as {
-    qwenElevenlabs?: {
-      llmApiKey?: unknown;
-      llmBaseUrl?: unknown;
-      llmModel?: unknown;
-      funasrUrl?: unknown;
-      elevenlabsApiKey?: unknown;
-      elevenlabsVoiceId?: unknown;
-      elevenlabsModelId?: unknown;
-      elevenlabsLanguageCode?: unknown;
-      elevenlabsStability?: unknown;
-      elevenlabsSimilarity?: unknown;
-      elevenlabsBaseUrl?: unknown;
-      delegationAck?: unknown;
-      cancelAck?: unknown;
-      vadEnergyThreshold?: unknown;
-      vadHangoverMs?: unknown;
-      vadMinSpeechMs?: unknown;
-    };
-  } | undefined;
+}
+
+type Section = Record<string, unknown> | undefined;
+
+function text(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function section(value: unknown): Section {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function readTuning(s: Section): PipelineTuning {
+  return {
+    delegationAck: text(s?.delegationAck),
+    cancelAck: text(s?.cancelAck),
+    vadMode: s?.vadMode === "silero" || s?.vadMode === "energy" ? s.vadMode : "auto",
+    sileroModelPath: text(s?.sileroModelPath),
+    vadThreshold: unitNumber(s?.vadThreshold),
+    smartTurn: typeof s?.smartTurn === "boolean" ? s.smartTurn : true,
+    smartTurnModelPath: text(s?.smartTurnModelPath),
+    smartTurnThreshold: unitNumber(s?.smartTurnThreshold),
+    smartTurnSilenceMs: positiveNumber(s?.smartTurnSilenceMs),
+    smartTurnMaxSilenceMs: positiveNumber(s?.smartTurnMaxSilenceMs),
+    vadEnergyThreshold: positiveNumber(s?.vadEnergyThreshold),
+    vadHangoverMs: positiveNumber(s?.vadHangoverMs),
+    vadMinSpeechMs: positiveNumber(s?.vadMinSpeechMs),
+  };
+}
+
+/**
+ * `pipeline` 配置段：
+ * `{ "asr": { "type": "funasr", "url": ... }, "tts": { "type": "elevenlabs", ... },
+ *    "llm": { "apiKey", "baseUrl", "model" }, ...VAD 等调节项 }`
+ */
+function loadPipeline(directory: string, warn: (message: string) => void): PipelineSettings | undefined {
+  const config = readPrivateConfigJson(directory, "自建语音流水线", warn);
   if (!config) return;
-  const section = config.qwenElevenlabs;
-  // 没写 llmApiKey 时用环境变量 OPENAI_API_KEY（默认模型是 gpt-6.1-terra）。
-  const llmApiKey = typeof section?.llmApiKey === "string" && section.llmApiKey.trim()
-    ? section.llmApiKey.trim()
-    : process.env.OPENAI_API_KEY?.trim() ?? "";
-  const funasrUrl = typeof section?.funasrUrl === "string" ? section.funasrUrl.trim() : "";
-  const elevenlabsApiKey = typeof section?.elevenlabsApiKey === "string" ? section.elevenlabsApiKey.trim() : "";
-  const elevenlabsVoiceId = typeof section?.elevenlabsVoiceId === "string" ? section.elevenlabsVoiceId.trim() : "";
-  if (!llmApiKey || !funasrUrl || !elevenlabsApiKey || !elevenlabsVoiceId) {
-    warn(`Qwen+ElevenLabs 语音未启动。${join(directory, "config.json")} 需要填写 qwenElevenlabs.llmApiKey（或设置环境变量 OPENAI_API_KEY）、funasrUrl、elevenlabsApiKey 和 elevenlabsVoiceId。`);
+  const s = section(config.pipeline);
+  const llm = section(s?.llm);
+  // 没写 llm.apiKey 时用环境变量 OPENAI_API_KEY（默认模型是 gpt-6.1-terra）。
+  const llmApiKey = text(llm?.apiKey) ?? text(process.env.OPENAI_API_KEY) ?? "";
+  const asr = readSpeechSpec(s?.asr);
+  const tts = readSpeechSpec(s?.tts);
+  if (!asr || !tts) {
+    warn(`自建语音流水线未启动。${join(directory, "config.json")} 的 pipeline 段需要填写 asr.type 和 tts.type。`);
+    return;
+  }
+  return { asr, tts, llm: { apiKey: llmApiKey, baseUrl: text(llm?.baseUrl), model: text(llm?.model) }, tuning: readTuning(s) };
+}
+
+/** 旧的 qwenElevenlabs 配置段：固定 FunASR + ElevenLabs，换算成同样的设置。 */
+function loadQwenElevenLabs(directory: string, warn: (message: string) => void): PipelineSettings | undefined {
+  const config = readPrivateConfigJson(directory, "Qwen+ElevenLabs 语音", warn);
+  if (!config) return;
+  const s = section(config.qwenElevenlabs);
+  const llmApiKey = text(s?.llmApiKey) ?? text(process.env.OPENAI_API_KEY) ?? "";
+  const funasrUrl = text(s?.funasrUrl);
+  const elevenlabsApiKey = text(s?.elevenlabsApiKey);
+  const elevenlabsVoiceId = text(s?.elevenlabsVoiceId);
+  if (!funasrUrl || !elevenlabsApiKey || !elevenlabsVoiceId) {
+    warn(`Qwen+ElevenLabs 语音未启动。${join(directory, "config.json")} 需要填写 funasrUrl、elevenlabsApiKey 和 elevenlabsVoiceId。`);
     return;
   }
   return {
-    llmApiKey,
-    llmBaseUrl: typeof section?.llmBaseUrl === "string" && section.llmBaseUrl.trim() ? section.llmBaseUrl.trim() : undefined,
-    llmModel: typeof section?.llmModel === "string" && section.llmModel.trim() ? section.llmModel.trim() : undefined,
-    funasrUrl,
-    elevenlabsApiKey,
-    elevenlabsVoiceId,
-    elevenlabsModelId: typeof section?.elevenlabsModelId === "string" && section.elevenlabsModelId.trim() ? section.elevenlabsModelId.trim() : undefined,
-    elevenlabsLanguageCode: typeof section?.elevenlabsLanguageCode === "string" && section.elevenlabsLanguageCode.trim() ? section.elevenlabsLanguageCode.trim() : undefined,
-    elevenlabsStability: unitNumber(section?.elevenlabsStability),
-    elevenlabsSimilarity: unitNumber(section?.elevenlabsSimilarity),
-    delegationAck: typeof section?.delegationAck === "string" && section.delegationAck.trim() ? section.delegationAck.trim() : undefined,
-    cancelAck: typeof section?.cancelAck === "string" && section.cancelAck.trim() ? section.cancelAck.trim() : undefined,
-    vadEnergyThreshold: positiveNumber(section?.vadEnergyThreshold),
-    vadHangoverMs: positiveNumber(section?.vadHangoverMs),
-    vadMinSpeechMs: positiveNumber(section?.vadMinSpeechMs),
-    elevenlabsBaseUrl: typeof section?.elevenlabsBaseUrl === "string" && section.elevenlabsBaseUrl.trim() ? section.elevenlabsBaseUrl.trim() : undefined,
+    asr: { type: "funasr", url: funasrUrl },
+    tts: {
+      type: "elevenlabs",
+      apiKey: elevenlabsApiKey,
+      voiceId: elevenlabsVoiceId,
+      modelId: text(s?.elevenlabsModelId),
+      languageCode: text(s?.elevenlabsLanguageCode),
+      stability: unitNumber(s?.elevenlabsStability),
+      similarity: unitNumber(s?.elevenlabsSimilarity),
+      baseUrl: text(s?.elevenlabsBaseUrl),
+    },
+    llm: { apiKey: llmApiKey, baseUrl: text(s?.llmBaseUrl), model: text(s?.llmModel) },
+    tuning: readTuning(s),
   };
 }
 
@@ -257,6 +303,7 @@ export function apply(ctx: Context, config: Config): void {
   let apiKey: string | undefined;
   let url: string | undefined;
   let manager: ReturnType<typeof createCallManager> | undefined;
+  let pipelineTools: ReturnType<typeof createToolRegistry> | undefined;
   let invitation: { key: string; reason: string; expiresAt: number; ticket: string; accepted: boolean; resumeToken?: string } | undefined;
   const publicUrl = URL.parse(config.publicUrl ?? "");
   const callAddress = publicUrl?.protocol === "https:" && publicUrl.pathname === "/" &&
@@ -272,6 +319,8 @@ export function apply(ctx: Context, config: Config): void {
       return { ...hello, resumeToken: undefined, invited: { key: call.key, reason: call.reason } };
     }
   }
+
+  const remoteTicketAddress = new URL("https://127.0.0.1/");
 
   function callUrl(address: URL, ticket: string): string {
     const target = new URL(address);
@@ -293,16 +342,55 @@ export function apply(ctx: Context, config: Config): void {
     return callUrl(address, ticket);
   }
 
-  function noteConfig() {
+  /**
+   * 语音消息用哪套 TTS / ASR。优先级：
+   * TTS：voiceNotes.tts → 旧 voiceNotes 的 apiKey/voiceId → pipeline.tts → 其它段里的 ElevenLabs 密钥和音色。
+   * ASR：voiceNotes.asr → 能找到 ElevenLabs 密钥时用 Scribe（锁定中文）→ pipeline.asr。
+   */
+  function noteSpeech(): { tts?: SpeechSpec; asr?: SpeechSpec } {
     const file = readPrivateConfigJson(dataDir, "语音消息", message => log("warn", message));
-    const notes = file?.voiceNotes as { apiKey?: string; voiceId?: string; modelId?: string } | undefined;
-    const agent = file?.elevenlabs as { apiKey?: string; voiceId?: string } | undefined;
-    const diy = file?.qwenElevenlabs as { elevenlabsApiKey?: string; elevenlabsVoiceId?: string; elevenlabsModelId?: string } | undefined;
-    return {
-      apiKey: notes?.apiKey || agent?.apiKey || diy?.elevenlabsApiKey || process.env.ELEVENLABS_API_KEY,
-      voiceId: notes?.voiceId || agent?.voiceId || diy?.elevenlabsVoiceId,
-      modelId: notes?.modelId || diy?.elevenlabsModelId || "eleven_v4_turbo",
-    };
+    const notes = section(file?.voiceNotes);
+    const agent = section(file?.elevenlabs);
+    const diy = section(file?.qwenElevenlabs);
+    const pipeline = section(file?.pipeline);
+    const pipelineTts = readSpeechSpec(pipeline?.tts);
+    const pipelineAsr = readSpeechSpec(pipeline?.asr);
+    const elevenKey = text(notes?.apiKey) ?? text(agent?.apiKey) ?? text(diy?.elevenlabsApiKey) ??
+      (pipelineTts?.type === "elevenlabs" ? text(pipelineTts.apiKey) : undefined) ??
+      (pipelineAsr?.type === "elevenlabs" ? text(pipelineAsr.apiKey) : undefined) ??
+      text(process.env.ELEVENLABS_API_KEY);
+    const legacyTts = (voiceId: string | undefined): SpeechSpec | undefined => elevenKey && voiceId
+      ? { type: "elevenlabs", apiKey: elevenKey, voiceId, modelId: text(notes?.modelId) ?? text(diy?.elevenlabsModelId) ?? "eleven_v4_turbo" }
+      : undefined;
+    const tts = readSpeechSpec(notes?.tts) ??
+      legacyTts(text(notes?.voiceId)) ??
+      pipelineTts ??
+      legacyTts(text(agent?.voiceId) ?? text(diy?.elevenlabsVoiceId));
+    const asr = readSpeechSpec(notes?.asr) ??
+      (elevenKey ? { type: "elevenlabs", apiKey: elevenKey } : undefined) ??
+      pipelineAsr;
+    return { tts, asr };
+  }
+
+  /** 按设置建一个自建流水线 Provider（新 pipeline 段和旧 qwenElevenlabs 段共用）。 */
+  function pipelineProvider(id: string, settings: PipelineSettings): VoiceProvider {
+    apiKey = settings.llm.apiKey;
+    const diyTools = loadOptionalTools(dataDir, (message) => log("warn", message));
+    const funasrUrl = settings.asr.type === "funasr" ? text(settings.asr.url) : undefined;
+    const tools = createToolRegistry([...diyTools, createHotwordTool({ store: hotwordStore, funasrUrl })]);
+    pipelineTools = tools;
+    return createPipelineVoiceProvider({
+      id,
+      asr: asr.create(settings.asr, { keyterms: () => hotwordStore.list() }),
+      tts: tts.create(settings.tts),
+      llm: createOpenAiLlmAdapter(settings.llm),
+      ...settings.tuning,
+      dataDir,
+      backchannels: config.timing?.backchannels,
+      hotwords: hotwordStore,
+      tools,
+      log,
+    });
   }
 
   function log(level: "info" | "warn" | "error", message: string): void {
@@ -316,7 +404,7 @@ export function apply(ctx: Context, config: Config): void {
   const sessionDelegator = createSessionDelegator({ ctx, agent: getAgent, log });
   const context: PaContextSource = {
     async load() {
-      let persona = "你是用户的个人助理。";
+      let persona = process.env.PA_PERSONA?.trim() ?? "";
       let recent;
       if (config.personaFile) {
         try {
@@ -336,6 +424,8 @@ export function apply(ctx: Context, config: Config): void {
   };
 
   const hotwordStore = new HotwordStore(join(dataDir, "hotwords.json"));
+  const asr = createAsrRegistry();
+  const tts = createTtsRegistry();
   const providers = createProviderRegistry({
     fake: () => createFakeProvider(),
     seeduplex: () => {
@@ -352,16 +442,15 @@ export function apply(ctx: Context, config: Config): void {
       const tools = createToolRegistry([...diyTools, createHotwordTool({ store: hotwordStore })]);
       return createElevenLabsAgentProvider({ ...secrets, tools });
     },
+    pipeline: () => {
+      const settings = loadPipeline(dataDir, (message) => log("warn", message));
+      if (!settings) throw new Error("pipeline-unconfigured");
+      return pipelineProvider("pipeline", settings);
+    },
     "qwen-elevenlabs": () => {
-      const secrets = loadQwenElevenLabs(dataDir, (message) => log("warn", message));
-      if (!secrets) throw new Error("qwen-elevenlabs-unconfigured");
-      apiKey = secrets.llmApiKey;
-      const diyTools = loadOptionalTools(dataDir, (message) => log("warn", message));
-      const tools = createToolRegistry([
-        ...diyTools,
-        createHotwordTool({ store: hotwordStore, funasrUrl: secrets.funasrUrl }),
-      ]);
-      return createQwenElevenLabsProvider({ ...secrets, hotwords: hotwordStore, tools });
+      const settings = loadQwenElevenLabs(dataDir, (message) => log("warn", message));
+      if (!settings) throw new Error("qwen-elevenlabs-unconfigured");
+      return pipelineProvider("qwen-elevenlabs", settings);
     },
   });
 
@@ -370,11 +459,19 @@ export function apply(ctx: Context, config: Config): void {
     get url() { return url; },
     get webCallAvailable() { return Boolean(token && webCallAddress()); },
     providers,
+    asr,
+    tts,
     startAppCall: () => startCall(callAddress),
+    startRemoteAppCall() {
+      if (!url || !token || !manager) return { error: "unavailable" };
+      // Deployed apps require an HTTPS URL, then use only its fragment as the Noise ticket.
+      const link = startCall(remoteTicketAddress);
+      return link ? { url: link } : { error: "busy" };
+    },
     startWebCall: () => startCall(webCallAddress()),
     async callUser(key, reason, tone, checkIn) {
       const app = ctx.get("paAppCalls") as AppCalls | undefined;
-      if (!app || !url || !callAddress || !token || manager?.current) return false;
+      if (!app || !url || !token || manager?.current) return false;
       if (invitation && invitation.expiresAt > Date.now()) return invitation.key === key;
       const call = {
         key, reason, expiresAt: Date.now() + 60_000,
@@ -382,23 +479,25 @@ export function apply(ctx: Context, config: Config): void {
       };
       invitation = call;
       const delivered = await app.ring({
-        key, text: reason, expiresAt: call.expiresAt, tone,
+        key, text: reason, expiresAt: call.expiresAt, tone, remoteOnly: !callAddress,
         opener: checkIn?.opener?.trim() || undefined,
         questions: checkIn?.questions?.map(question => question.trim()).filter(Boolean).slice(0, 2),
-        accept() {
-          if (invitation !== call || call.expiresAt <= Date.now() || manager?.current) return;
+        accept(remote) {
+          const address = remote ? remoteTicketAddress : callAddress;
+          if (!address || invitation !== call || call.expiresAt <= Date.now() || manager?.current) return;
           call.accepted = true;
-          return callUrl(callAddress, call.ticket);
+          return callUrl(address, call.ticket);
         },
         decline() { if (invitation === call) invitation = undefined; },
       });
       if (!delivered && invitation === call && !call.accepted) invitation = undefined;
       return delivered || call.accepted;
     },
-    async synthesizeNote(text, signal) {
-      const { apiKey, voiceId, modelId } = noteConfig();
-      if (!apiKey || !voiceId) throw new Error("尚未配置语音消息的 ElevenLabs 密钥或音色");
-      return voiceNote(dataDir, text, { apiKey, voiceId, modelId }, signal);
+    async synthesizeNote(message, signal) {
+      const spec = noteSpeech().tts;
+      if (!spec) throw new Error("尚未配置语音消息的 TTS（voiceNotes.tts 或 pipeline.tts）");
+      const outputRate = 24000;
+      return voiceNote(dataDir, message, tts.create(spec, { outputRate }), outputRate, signal);
     },
     async deliver(delivery) {
       const call = manager?.current;
@@ -417,18 +516,18 @@ export function apply(ctx: Context, config: Config): void {
   ctx.provide("paVoice", voice);
   if (!ctx.get("paTranscriber")) ctx.provide("paTranscriber", {
     async transcribe(attachment: { path: string; mime: string; name?: string }) {
-      const { apiKey } = noteConfig();
-      if (!apiKey) return;
-      const audio = await openAsBlob(attachment.path, { type: attachment.mime });
-      const form = new FormData();
-      form.set("file", audio, attachment.name ?? "voice");
-      form.set("model_id", "scribe_v2");
-      const response = await fetch("https://api.elevenlabs.io/v1/speech-to-text", {
-        method: "POST", body: form, headers: { "xi-api-key": apiKey }, signal: AbortSignal.timeout(15_000),
-      });
-      if (!response.ok) throw new Error(`语音消息转写失败（HTTP ${response.status}）`);
-      const result = await response.json() as { text?: string };
-      return result.text?.trim() || undefined;
+      const spec = noteSpeech().asr;
+      if (!spec) return;
+      const adapter = asr.create(spec, { keyterms: () => hotwordStore.list() });
+      const signal = AbortSignal.timeout(30_000);
+      const result = adapter.transcribeFile
+        ? await adapter.transcribeFile({
+          data: await openAsBlob(attachment.path, { type: attachment.mime }),
+          name: attachment.name ?? "voice",
+          mime: attachment.mime,
+        }, { signal })
+        : await adapter.transcribe(await decodeToPcm16k(attachment.path, signal), { signal });
+      return hotwordStore.correct(result.trim()) || undefined;
     },
   });
   const recipient = { id: "voice", priority: 100, deliver: voice.deliver };
@@ -478,6 +577,16 @@ export function apply(ctx: Context, config: Config): void {
         });
         manager = createCallManager({
           store, provider, context, config: config.timing, log,
+          openBranch: pipelineTools ? async (id, reason, background) => {
+            const host = service();
+            if (!host?.openVoice) throw new Error("语音分支宿主尚未就绪");
+            const tools = pipelineTools!;
+            return host.openVoice({
+              id, reason, background, hotwords: hotwordStore.list().slice(-100),
+              operations: tools.list().map(({ name, description, parameters }) => ({ name, description, parameters })),
+              execute: (name, args, signal) => tools.execute(name, args, { signal }),
+            });
+          } : undefined,
           selectDelegator: () => service() ? agentmsg : sessionDelegator,
           onEnded() { if (invitation?.resumeToken) invitation = undefined; },
         });

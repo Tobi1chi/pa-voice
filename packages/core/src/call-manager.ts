@@ -56,9 +56,10 @@ export function createCallManager(options: Omit<SessionOptions, "delegator" | "c
       const delegator = selectDelegator();
       const session = createVoiceSession({
         ...options, delegator, conversationId: recoverId,
+        reason: hello.invited?.reason,
         context: hello.invited?.reason ? {
           async load() {
-            const context = await options.context?.load() ?? { persona: "你是用户的个人助理。" };
+            const context = await options.context?.load() ?? { persona: "" };
             return { ...context, situation: [context.situation, `是你打来的电话。来电缘由：${hello.invited!.reason}`].filter(Boolean).join("\n") };
           },
         } : options.context,

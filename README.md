@@ -10,9 +10,9 @@
 
 在 pa-app 的 `.env` 设置 `PA_VOICE_PROVIDER=elevenlabs`。来电还需要已配对且在线的 pa-mobile，以及手机可访问的 `PA_VOICE_PUBLIC_URL`。该地址须为 HTTPS 站点首页，将网页及 `/ws` 转发到语音监听端口，默认 `127.0.0.1:8787`。
 
-- 主 PA 在 `im_send` 传 `call: true` 时，用 `text` 作为来电缘由。在线手机收到来电，接听后打开语音通话页。浏览器需要用户点击「接通」才能启用麦克风。来电邀请有效期为一分钟。手机未送达时，工具继续尝试发送文字。
+- 主 PA 调用 `voice_call` 时，用 `reason` 作为来电缘由。在线手机收到来电，接听后打开语音通话页。浏览器需要用户点击「接通」才能启用麦克风。来电邀请有效期为一分钟。邀请未送达时，拨号工具返回失败。
 - 主 PA 在 `im_send` 填 `voice` 时，用它生成一条 24 kHz PCM WAV，`text` 保留可读正文。pa-mobile 可录制语音消息，并可播放收到的语音附件。语音合成失败时仍送达文字。
-- 在 `<dataDir>/config.json` 的 `voiceNotes` 下设置 `apiKey`、`voiceId`，可选 `modelId`。也可沿用文件中已有的 ElevenLabs 密钥和音色，或从 `ELEVENLABS_API_KEY` 读取密钥。未设合成模型时优先沿用已有自建配置，否则使用 `eleven_v4_turbo`。手机语音消息通过 ElevenLabs Scribe 转写后交给主 PA。
+- 语音消息的合成和转写用可替换的 TTS / ASR 组件，在 `<dataDir>/config.json` 的 `voiceNotes.tts`、`voiceNotes.asr` 里按 `type` 选（见 [docs/elevenlabs-diy-guide.md](docs/elevenlabs-diy-guide.md) 第六节）。旧写法 `voiceNotes.apiKey`、`voiceId`、`modelId` 仍然有效，也可沿用文件中已有的 ElevenLabs 密钥和音色，或从 `ELEVENLABS_API_KEY` 读取密钥。没指定转写组件时用 ElevenLabs Scribe，并固定识别中文。
 
 给 PA 加上实时语音：边听边说，随时打断，要查要办的事交给后面的主 PA，办的时候照样聊，办好了挑个空档说给你听。
 
