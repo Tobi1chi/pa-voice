@@ -1,3 +1,4 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import type { TestContext } from "node:test";
 import {
   createVoiceSession, defaultConfig, openVoiceStore, type AudioFrame, type AudioPeer, type ContextUpdate,
@@ -144,8 +145,8 @@ export function harness(t: TestContext, options: {
   const playback = (outputId: string, playedMs = 100, ended = true, epoch = session.snapshot().epoch) =>
     client.send({ type: "playback", epoch, outputId, playedMs, ended });
   const update = (text = "结果", extra: Partial<DelegationUpdate> = {}) => {
-    const taskId = (amended.at(-1) ?? started.at(-1) ?? recovered.at(-1)?.at(-1))!.id;
-    sink!.update({ taskId, updateId: `update:${text}`, kind: "result", text, at: new Date(clock.now()).toISOString(), ...extra });
+    const taskId = ((amended.at(-1) ?? started.at(-1) ?? recovered.at(-1)?.at(-1)) ?? invariantFailure("Expected value")).id;
+    (sink ?? invariantFailure("Expected sink")).update({ taskId, updateId: `update:${text}`, kind: "result", text, at: new Date(clock.now()).toISOString(), ...extra });
   };
 
   return {

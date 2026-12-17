@@ -1,3 +1,4 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
 import {
@@ -827,13 +828,11 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         });
       }
 
-      const vadCurrentMs = () => (sileroVad ? sileroVad.currentMs : energyVad!.currentMs);
-      const vadHasMinimumSpeech = () => (sileroVad ? sileroVad.hasMinimumSpeech : energyVad!.hasMinimumSpeech);
-      const vadCurrentAudio = () => (sileroVad ? sileroVad.currentAudio() : energyVad!.currentAudio());
-      const vadReset = () => {
-        if (sileroVad) sileroVad.reset();
-        else energyVad!.reset();
-      };
+      const activeVad = sileroVad ?? energyVad ?? invariantFailure("VAD initialization failed");
+      const vadCurrentMs = () => activeVad.currentMs;
+      const vadHasMinimumSpeech = () => activeVad.hasMinimumSpeech;
+      const vadCurrentAudio = () => activeVad.currentAudio();
+      const vadReset = () => activeVad.reset();
 
       let vadGeneration = 0;
       let vadQueue: Promise<void> = Promise.resolve();

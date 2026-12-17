@@ -15,7 +15,7 @@ export function verbatimText(text: string): string {
     .replace(/^[ \t]*\||\|[ \t]*$/gm, "")
     .replace(/[ \t]*\|[ \t]*/g, "，")
     .replace(/(\*\*|__|~~|\*|_|\x60)([^\n]+?)\1/g, "$2")
-    .replace(/[#*0-9]\uFE0F?\u20E3|[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}\uFE0F\u200D]/gu, "")
+    .replace(/[#*0-9]\uFE0F?\u20E3|[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}\u200D]|\uFE0F/gu, "")
     .replace(/【([^】]*)】/g, "（$1）")
     .replace(/^[ \t]+|[ \t]+$/gm, "")
     .replace(/\n{2,}/g, "\n")

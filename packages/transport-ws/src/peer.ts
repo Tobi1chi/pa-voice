@@ -1,3 +1,4 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { WebSocket } from "ws";
 import type { RawData } from "ws";
@@ -67,7 +68,7 @@ export function acceptPeer(
   function drain() {
     if (closing || ws.readyState !== WebSocket.OPEN) return;
     while (queue.length && ws.bufferedAmount < socketWatermark) {
-      const { data } = queue.shift()!;
+      const { data } = (queue.shift() ?? invariantFailure("Expected queue.shift"));
       queuedBytes -= Buffer.byteLength(data);
       send(data);
     }
@@ -109,7 +110,7 @@ export function acceptPeer(
     },
     onEvent(callback) {
       listener = callback;
-      while (pending.length) listener(pending.shift()!);
+      while (pending.length) listener((pending.shift() ?? invariantFailure("Expected pending.shift")));
     },
     close(reason) {
       close(1000, reason);

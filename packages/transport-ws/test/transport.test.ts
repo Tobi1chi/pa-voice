@@ -31,11 +31,11 @@ test("serves only GET and leaves out-of-root paths inaccessible", { timeout: 300
   t.after(() => transport.stop());
   const page = await fetch(url);
   assert.equal(page.status, 200);
-  assert.match(page.headers.get("content-type")!, /^text\/html/);
+  assert.match((page.headers.get("content-type") ?? assert.fail("Expected page.headers.get")), /^text\/html/);
   assert.equal(page.headers.get("cache-control"), "no-store");
   assert.match(await page.text(), /PA 语音/);
   const module = await fetch(url + "/lib/frames.js");
-  assert.match(module.headers.get("content-type")!, /^text\/javascript/);
+  assert.match((module.headers.get("content-type") ?? assert.fail("Expected module.headers.get")), /^text\/javascript/);
   await module.text();
   assert.equal(await httpStatus(url, "/style.css", "POST"), 405);
   assert.equal(await httpStatus(url, "/%2e%2e/%2e%2e/package.json"), 403);

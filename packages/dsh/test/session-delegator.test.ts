@@ -141,7 +141,7 @@ test("DSH recovers answers from the log, never resubmits and injects the archive
   });
   assert.deepEqual(recentSessionTurns(host.agent), [{ role: "assistant", text: "上一件事处理好了" }]);
   agent = undefined;
-  assert.match((await resumed.start(task("offline"), sink)).detail!, /主会话还没启动/u);
+  assert.match(((await resumed.start(task("offline"), sink)).detail ?? assert.fail("Expected value")), /主会话还没启动/u);
   await resumed.dispose();
   host.say(21, "撤下监听后的内容");
   host.end(21);

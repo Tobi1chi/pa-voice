@@ -1,3 +1,4 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import { systemClock } from "./config.ts";
 import { createVoiceSession } from "./session.ts";
 import type { VoiceSession } from "./session.ts";
@@ -60,7 +61,7 @@ export function createCallManager(options: Omit<SessionOptions, "delegator" | "c
         context: hello.invited?.reason ? {
           async load() {
             const context = await options.context?.load() ?? { persona: "" };
-            return { ...context, situation: [context.situation, `是你打来的电话。来电缘由：${hello.invited!.reason}`].filter(Boolean).join("\n") };
+            return { ...context, situation: [context.situation, `是你打来的电话。来电缘由：${(hello.invited ?? invariantFailure("Expected hello.invited")).reason}`].filter(Boolean).join("\n") };
           },
         } : options.context,
         onEnded(reason) {

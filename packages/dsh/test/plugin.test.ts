@@ -32,7 +32,8 @@ test("schema defaults and real Cordis optional recipient lifecycle without a See
   const ctx = new Context();
   const installed = await ctx.plugin(plugin, { dataDir: data.path, provider: "seeduplex" });
   t.after(async () => { await installed.dispose(); data.remove(); });
-  const voice = ctx.get("paVoice")!;
+  const voice = ctx.get("paVoice");
+  assert.ok(voice != null);
   assert.equal(voice.active, false);
   assert.equal(voice.url, undefined);
   const delivery = { key: "then", text: "下午三点开会。", urgent: false };
@@ -59,11 +60,12 @@ test("real Cordis starts the fake plugin with a private access file and tears it
   const detach = ctx.provide("paAgentmsg", fake.service);
   const installed = await ctx.plugin(plugin, { dataDir: data.path, port: 0, timing: { gapMs: 5, transcriptGraceMs: 10 } });
   t.after(async () => { await installed.dispose(); await detach(); data.remove(); });
-  const voice = ctx.get("paVoice")!;
+  const voice = ctx.get("paVoice");
+  assert.ok(voice != null);
   const startupError = () => ctx.logger.buffer.find(({ name, type }) => name === "pa-voice" && type === "error");
   await until(() => Boolean(voice.url || startupError()));
   assert.ok(voice.url, startupError()?.args[0]);
-  const url = voice.url!;
+  const url = voice.url;
   const access = join(data.path, "url.txt");
   assert.equal(statSync(access).mode & 0o777, 0o600);
   assert.equal(statSync(join(data.path, "token")).mode & 0o777, 0o600);
@@ -112,7 +114,7 @@ test("real Cordis starts the fake plugin with a private access file and tears it
     held = undefined;
     send({ type: "text", id: `chat-${delivery.key}`, text: "你好" });
     await until(() => held !== undefined);
-    const chat: OutputEnd = held!;
+    const chat: OutputEnd = (held ?? assert.fail("Expected held"));
     const offset = messages.length;
     const result = recipient.deliver(delivery);
     if (!interrupts) acknowledge(chat);

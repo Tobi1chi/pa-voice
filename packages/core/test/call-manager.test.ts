@@ -60,7 +60,8 @@ test("manager refuses a concurrent client, honours the matching token and replac
   t.after(async () => { await manager.close(); f.store.close(); });
   const first = mockPeer();
   manager.attach(first.peer, hello);
-  const call = manager.current!;
+  const call = manager.current;
+  assert.ok(call != null);
   const denied = mockPeer();
   manager.attach(denied.peer, hello);
   assert.equal(manager.current, call);
@@ -84,7 +85,7 @@ test("manager resumes a recent crash and a retried receipt shares its pending sp
   t.after(async () => { await manager.close(); f.store.close(); });
   manager.attach(mockPeer().peer, hello);
   await f.clock.flush();
-  const receiving = manager.current!.session.deliver({ key: "flight", text: "九点出发。", urgent: false }, { taskId: "ready" });
+  const receiving = (manager.current ?? assert.fail("Expected manager.current")).session.deliver({ key: "flight", text: "九点出发。", urgent: false }, { taskId: "ready" });
   await f.clock.advance(5);
   assert.equal(manager.current?.session.conversationId, id);
   assert.deepEqual(f.recovered.map(({ id }) => id), ["ready", "running"]);

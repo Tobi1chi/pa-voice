@@ -106,7 +106,7 @@ export function createPlayback(options: {
     heard?.(output, output.turn?.heardText ?? "");
     if (interrupted && output.peer) {
       let epoch = retired.get(output.epoch);
-      if (!epoch) retired.set(output.epoch, epoch = new Map());
+      if (!epoch) { epoch = new Map(); retired.set(output.epoch, epoch); }
       epoch.set(output.id, output);
     }
     settled(output);

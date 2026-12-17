@@ -1,5 +1,5 @@
 import type { VoiceProvider } from "@pa-voice/core";
-import { WebSocket } from "ws";
+import type { WebSocket } from "ws";
 import type { HotwordStore } from "./hotwords.ts";
 import {
   createElevenLabsTtsAdapter,

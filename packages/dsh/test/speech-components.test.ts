@@ -37,7 +37,7 @@ async function setup(t: test.TestContext, config: unknown) {
   // An unconfigured seeduplex keeps the test from starting a call listener.
   const installed = await ctx.plugin(plugin, { dataDir: data.path, provider: "seeduplex" });
   t.after(async () => { await installed.dispose(); data.remove(); });
-  return { ctx, dir: data.path, write, voice: ctx.get("paVoice")!, transcriber: ctx.get("paTranscriber")! };
+  return { ctx, dir: data.path, write, voice: (ctx.get("paVoice") ?? assert.fail("Expected ctx.get")), transcriber: (ctx.get("paTranscriber") ?? assert.fail("Expected ctx.get")) };
 }
 
 test("voice notes use whichever ASR and TTS components the config names", async (t) => {
@@ -99,7 +99,7 @@ test("old configs keep transcribing with ElevenLabs Scribe, now pinned to Chines
   const seen: Record<string, unknown>[] = [];
   const builtIn = voice.asr;
   const fetchImpl = (async (_url: string | URL, init?: RequestInit) => {
-    const form = init!.body as FormData;
+    const form = (init ?? assert.fail("Expected init")).body as FormData;
     seen.push({ language: form.get("language_code") });
     return Response.json({ text: "你好" });
   }) as typeof fetch;

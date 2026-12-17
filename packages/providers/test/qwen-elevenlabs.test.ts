@@ -323,7 +323,8 @@ test("pipeline provider handles VAD, FunASR, gpt-6.1-terra SSE, ElevenLabs TTS, 
     assert.equal(llmRequests[0]?.messages[0]?.content?.includes(VOICE_OUTPUT_RULES), true);
 
     // 默认走 text-to-dialogue + eleven_v4 + 中文，和官方 Agent 一致
-    const ttsSocket = MockTtsWebSocket.instances.at(-1)!;
+    const ttsSocket = MockTtsWebSocket.instances.at(-1);
+    assert.ok(ttsSocket != null);
     const ttsUrl = new URL(ttsSocket.url);
     assert.equal(ttsUrl.pathname, "/v1/text-to-dialogue/stream-input");
     assert.equal(ttsUrl.searchParams.get("model_id"), "eleven_v4");
@@ -433,7 +434,7 @@ test("ElevenLabs TTS adapter keeps the legacy endpoint for v2.5 models", async (
   stream.sendText("你好。");
   stream.end();
   await stream.waitDone();
-  const socket = MockTtsWebSocket.instances[0]!;
+  const socket = MockTtsWebSocket.instances[0];
   const url = new URL(socket.url);
   assert.equal(url.pathname, "/v1/text-to-speech/v/stream-input");
   assert.equal(url.searchParams.get("language_code"), "zh");
@@ -473,9 +474,9 @@ test("pipeline opens the TTS socket before the LLM answers", async () => {
 
   session.sendText("在吗");
   await waitFor(() => MockTtsWebSocket.instances.length === 1);
-  await waitFor(() => MockTtsWebSocket.instances[0]!.readyState === WebSocket.OPEN);
+  await waitFor(() => MockTtsWebSocket.instances[0].readyState === WebSocket.OPEN);
   assert.equal(events.some((e) => e.type === "assistant.output.started"), false, "no output before the LLM speaks");
-  assert.deepEqual(MockTtsWebSocket.instances[0]!.sent.length, 1, "only the handshake so far");
+  assert.deepEqual(MockTtsWebSocket.instances[0].sent.length, 1, "only the handshake so far");
 
   gate.resolve();
   await waitFor(() => events.some((e) => e.type === "assistant.output.done"));
@@ -519,7 +520,7 @@ test("delegation speaks an instant ack and skips the second LLM round", async ()
   assert.equal(events.some((e) => e.type === "delegation.requested" && e.task === "查明天日程"), true);
   assert.equal(events.some((e) => e.type === "assistant.transcript" && e.text === "好呀，人家这就去看看。"), true);
   assert.equal(events.some((e) => e.type === "assistant.audio"), true);
-  const sent = MockTtsWebSocket.instances[0]!.sent;
+  const sent = MockTtsWebSocket.instances[0].sent;
   assert.deepEqual(sent[1], { inputs: [{ text: "好呀，人家这就去看看。", voice_id: "voice-1" }] });
   await session.close();
 });
@@ -563,7 +564,7 @@ test("cleanAsrText drops FunASR noise tags", () => {
 function tone(amplitude: number, ms: number): Uint8Array {
   const n = Math.floor(16 * ms);
   const buf = Buffer.alloc(n * 2);
-  for (let i = 0; i < n; i += 1) buf.writeInt16LE(Math.round(amplitude * Math.sin(2 * Math.PI * 200 * i / 16000) * 1.414), i * 2);
+  for (let i = 0; i < n; i += 1) buf.writeInt16LE(Math.round(amplitude * Math.sin(2 * Math.PI * 200 * i / 16000) * Math.SQRT2), i * 2);
   return new Uint8Array(buf);
 }
 
@@ -590,7 +591,7 @@ async function playingSession(asrTexts: string[]) {
         return new Response(JSON.stringify({ text: asrTexts.shift() ?? "" }), { status: 200 });
       }
       const body = JSON.parse(String(init?.body ?? "{}")) as { messages: Array<{ role: string; content: string }> };
-      llmPrompts.push(body.messages.at(-1)!.content);
+      llmPrompts.push((body.messages.at(-1) ?? assert.fail("Expected body.messages.at")).content);
       return makeSseResponse([{ choices: [{ delta: { content: "明天上午十点有个项目评审，下午都空着。" } }] }]);
     }) as typeof fetch,
   });

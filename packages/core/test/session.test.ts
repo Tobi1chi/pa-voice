@@ -369,7 +369,7 @@ test("sync throws, rejections and declines from start and amend become voiced fa
   h.request("amend", "改成明天", "amending");
   await h.clock.flush();
   assert.deepEqual(h.tasks().map(({ state }) => state), ["failed", "failed", "failed", "failed"]);
-  assert.match(h.tasks()[2].result!, /今天的预约已满。/u);
+  assert.match((h.tasks()[2].result ?? assert.fail("Expected h.tasks")), /今天的预约已满。/u);
   for (let index = 0; index < 4; index++) {
     await h.clock.advance(h.config.gapMs);
     assert.match(h.spoken()[index].text, /^【.*没办成.*】.*没办成/u);
@@ -442,7 +442,7 @@ test("late phrasing keeps result verbatim; verbatim providers get an audible bri
     h.update(result);
     await h.clock.advance(h.config.gapMs);
     const [injection] = h.spoken();
-    const [, hint, audible] = /^【([^】]+)】(.*)$/su.exec(injection.text)!;
+    const [, hint, audible] = (/^【([^】]+)】(.*)$/su.exec(injection.text) ?? assert.fail("Expected value"));
     assert.match(hint, /对了.*帮我查天气/u);
     assert.ok(audible.endsWith(result));
     if (speak === "verbatim") assert.match(audible, /^对了，刚才你让我.*帮我查天气/u);
@@ -459,7 +459,7 @@ test("settle by ratio, use new id for one re-say, and preserve second-cut result
   h.output("attributed", { injectId: h.spoken()[0].id });
   h.playback("attributed", 59, false);
   h.client.send({ type: "interrupt" });
-  assert.match(h.silent().at(-1)!.text, /打断.*结果一/u);
+  assert.match((h.silent().at(-1) ?? assert.fail("Expected h.silent")).text, /打断.*结果一/u);
   await h.clock.advance(h.config.gapMs);
   assert.notEqual(h.spoken()[0].id, h.spoken()[1].id);
   h.output("resaid");
@@ -521,7 +521,7 @@ test("claimed cancellations suppress in-flight results, ambiguities only inject 
   h.request("train", "订杭州火车");
   h.emit({ type: "delegation.cancel" });
   assert.deepEqual(h.cancelled, []);
-  assert.match(h.silent().at(-1)!.text, /查北京天气、订杭州火车/u);
+  assert.match((h.silent().at(-1) ?? assert.fail("Expected h.silent")).text, /查北京天气、订杭州火车/u);
   const { promise, resolve } = Promise.withResolvers<Awaited<ReturnType<NonNullable<typeof h.hooks.cancel>>>>();
   h.hooks.cancel = () => promise;
   h.emit({ type: "delegation.cancel", hint: "取消火车" });
@@ -531,7 +531,7 @@ test("claimed cancellations suppress in-flight results, ambiguities only inject 
   assert.equal(h.session.snapshot().queued, 0);
   resolve({ status: "too-late" });
   await h.clock.flush();
-  assert.match(h.silent().at(-1)!.text, /已经办完.*已经订好了/u);
+  assert.match((h.silent().at(-1) ?? assert.fail("Expected h.silent")).text, /已经办完.*已经订好了/u);
   h.update("迟到消息", { taskId: h.started[1].id });
   assert.equal(h.session.snapshot().queued, 0);
 
@@ -553,7 +553,7 @@ test("a UI cancellation drops a queued result and fuzzy cancel can select the on
   h.hooks.cancel = () => Promise.resolve({ status: "too-late" });
   h.client.send({ type: "task.cancel", taskId: h.started[1].id });
   await h.clock.flush();
-  assert.match(h.silent().at(-1)!.text, /已出结果/u);
+  assert.match((h.silent().at(-1) ?? assert.fail("Expected h.silent")).text, /已出结果/u);
   await h.clock.advance(h.config.gapMs);
   assert.equal(h.spoken().length, 0);
   assert.deepEqual(h.cancelled, h.started.map(({ id }) => id));
@@ -587,7 +587,7 @@ test("provider loss flushes, restores heard history and session id, and rejects 
   assert.deepEqual(h.receivedText, ["我还在"]);
   assert.equal(h.session.snapshot().connection, "live");
   assert.equal(h.trace.at(-1), "mute:true");
-  assert.match(h.silent().at(-1)!.text, /还在办理.*帮我查天气/u);
+  assert.match((h.silent().at(-1) ?? assert.fail("Expected h.silent")).text, /还在办理.*帮我查天气/u);
   assert.ok(!h.client.messages.some((message) => message.type === "output.start" && message.outputId === "stale"));
   assert.deepEqual(h.store.getTurns(h.session.conversationId).map(({ text }) => text), ["早上好", "甲乙丙丁戊己庚辛壬癸", "我还在"]);
 });

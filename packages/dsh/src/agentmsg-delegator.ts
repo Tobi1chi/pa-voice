@@ -1,3 +1,4 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import { systemClock } from "@pa-voice/core";
 import type { Clock, DelegationTask, Delegator } from "@pa-voice/core";
 import type { PaAgentmsg, UserDelivery, UserMessage } from "./agentmsg-types.ts";
@@ -95,7 +96,7 @@ export function createAgentmsgDelegator(options: {
     if (delivery.inReplyTo) {
       const reference = ids.get(delivery.inReplyTo);
       if (reference) {
-        const registration = tasks.get(reference.taskId)!;
+        const registration = tasks.get(reference.taskId) ?? invariantFailure("Expected tasks.get");
         if (reference.revision !== registration.task.revision) return "superseded";
         if (delivery.topic) topics.set(delivery.topic, reference.taskId);
         return { taskId: reference.taskId };

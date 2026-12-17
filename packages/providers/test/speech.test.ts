@@ -12,7 +12,7 @@ import {
 function capture() {
   const calls: { url: string; form: FormData }[] = [];
   const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
-    calls.push({ url: String(url), form: init!.body as FormData });
+    calls.push({ url: String(url), form: (init ?? assert.fail("Expected init")).body as FormData });
     return Response.json({ text: " 你好 " });
   }) as typeof fetch;
   return { calls, fetchImpl };
@@ -60,7 +60,7 @@ test("ElevenLabs Scribe always pins the language so Chinese is not guessed as so
   assert.equal(calls[0].form.get("tag_audio_events"), "false");
   assert.equal(calls[0].form.get("file_format"), "pcm_s16le_16");
 
-  await adapter.transcribeFile!({ data: new Blob(["ogg"]), name: "voice.ogg", mime: "audio/ogg" }, { signal });
+  await (adapter.transcribeFile ?? assert.fail("Expected adapter.transcribeFile")).bind(adapter)({ data: new Blob(["ogg"]), name: "voice.ogg", mime: "audio/ogg" }, { signal });
   assert.equal(calls[1].form.get("language_code"), "zho");
   assert.equal(calls[1].form.get("file_format"), null, "encoded files are sniffed by the service");
   assert.equal((calls[1].form.get("file") as File).name, "voice.ogg");

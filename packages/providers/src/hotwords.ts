@@ -1,3 +1,4 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { VoiceTool } from "./tools.ts";
@@ -55,7 +56,7 @@ export class HotwordStore {
     if (!replacements.size) return text;
     const pattern = [...replacements.keys()].sort((a,b) => b.length - a.length)
       .map(word => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-    return text.replace(new RegExp(pattern, "g"), match => replacements.get(match)!);
+    return text.replace(new RegExp(pattern, "g"), match => (replacements.get(match) ?? invariantFailure("Expected replacements.get")));
   }
 
   set(words: string[], aliases = this.read().aliases): string[] {

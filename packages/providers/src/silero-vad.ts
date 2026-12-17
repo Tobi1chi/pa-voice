@@ -103,7 +103,7 @@ export async function createSileroOnnxScorer(options: {
   let state = new Float32Array(2 * 1 * 128);
   let hState = new Float32Array(2 * 1 * 64);
   let cState = new Float32Array(2 * 1 * 64);
-  let context = new Float32Array(SILERO_CONTEXT_SAMPLES);
+  const context = new Float32Array(SILERO_CONTEXT_SAMPLES);
 
   return {
     async score(frame512: Float32Array): Promise<number> {

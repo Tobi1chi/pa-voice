@@ -1,3 +1,4 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
 import type {
@@ -184,7 +185,7 @@ async function connectSession(
       return;
     }
     nextAudioAt = time - nextAudioAt > 10 ? time + 20 : nextAudioAt + 20;
-    send("input_audio_buffer.append", { audio: audioQueue.shift()!.toString("base64") });
+    send("input_audio_buffer.append", { audio: (audioQueue.shift() ?? invariantFailure("Expected audioQueue.shift")).toString("base64") });
     if (audioQueue.length) sendNextAudio();
   }
 

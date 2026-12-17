@@ -103,7 +103,7 @@ test("seeds paired history, streams 640-byte chunks and closes after acknowledge
     await until(() => messages.filter(({ type }) => type === "input_audio_buffer.append").length === 3 ? true : undefined);
     assert.deepEqual(messages.slice(-3).map(({ type }) => type),
       ["input_audio_mute.commit", "input_audio_unmute.commit", "input_audio_buffer.append"]);
-    assert.deepEqual(Buffer.from(messages.at(-1)!.audio as string, "base64"), Buffer.alloc(640, 5));
+    assert.deepEqual(Buffer.from((messages.at(-1) ?? assert.fail("Expected messages.at")).audio as string, "base64"), Buffer.alloc(640, 5));
 
     const closing = session.close();
     assert.equal(session.close(), closing);
@@ -223,7 +223,7 @@ test("missing cancel acknowledgement releases the speak queue after two seconds"
 
   const socket = new Socket();
   const provider = createSeeduplexProvider({
-    apiKey: fixtureKey, WebSocketImpl: function () { return socket; } as unknown as typeof WebSocket,
+    apiKey: fixtureKey, WebSocketImpl: function MockSocket() { return socket; } as unknown as typeof WebSocket,
   });
   const events: VoiceProviderEvent[] = [];
   const connection = provider.connect({ instructions: "", history: [], onEvent: (event) => events.push(event) });

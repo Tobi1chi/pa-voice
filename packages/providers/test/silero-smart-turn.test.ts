@@ -79,8 +79,8 @@ test("SileroVad detects speech with pre-roll, hysteresis, and rejects short clic
   const ends = events.filter((e): e is Extract<SileroVadEvent, { type: "end" }> => e.type === "end");
   assert.equal(starts.length, 1);
   assert.equal(ends.length, 1);
-  assert.equal(ends[0]!.accepted, true);
-  assert.ok(ends[0]!.durationMs >= 160 + 700, `expected pre-roll + speech + hangover, got ${ends[0]!.durationMs}`);
+  assert.equal(ends[0].accepted, true);
+  assert.ok(ends[0].durationMs >= 160 + 700, `expected pre-roll + speech + hangover, got ${ends[0].durationMs}`);
 });
 
 test("SileroVad + SmartTurn ends turn quickly at smartTurnSilenceMs when complete", async () => {
@@ -148,7 +148,7 @@ test("SileroVad + SmartTurn holds turn across mid-sentence pause and merges resu
   assert.equal(calls, 2, "SmartTurn should run once per pause, not every 32ms");
   assert.equal(starts.length, 1, "should stay in one utterance");
   assert.equal(ends.length, 1, "should emit one merged utterance");
-  assert.equal(ends[0]!.voicedMs, (6 + 5) * 32);
+  assert.equal(ends[0].voicedMs, (6 + 5) * 32);
 });
 
 test("SileroVad + SmartTurn force-ends at maxIncompleteSilenceMs and falls back on error", async () => {
@@ -334,21 +334,21 @@ test("Core syncs interrupted heardText back into running pipeline LLM context an
   await session.start();
 
   // Turn 1: assistant speaks a 22-char reply; client only hears ~50% before user interrupts!
-  emitPeer!({ type: "text", id: "m1", text: "明天有什么安排" });
+  (emitPeer ?? assert.fail("Expected emitPeer"))({ type: "text", id: "m1", text: "明天有什么安排" });
   await waitFor(() => totalMs > 0);
-  emitPeer!({ type: "playback", epoch: outputEpoch, outputId, playedMs: totalMs * 0.5, ended: false });
-  emitPeer!({ type: "interrupt" });
+  (emitPeer ?? assert.fail("Expected emitPeer"))({ type: "playback", epoch: outputEpoch, outputId, playedMs: totalMs * 0.5, ended: false });
+  (emitPeer ?? assert.fail("Expected emitPeer"))({ type: "interrupt" });
 
   // Turn 2: user follows up; LLM should see the truncated heard text + interruption marker!
-  emitPeer!({ type: "text", id: "m2", text: "那下午呢" });
+  (emitPeer ?? assert.fail("Expected emitPeer"))({ type: "text", id: "m2", text: "那下午呢" });
   await waitFor(() => llmRequests.length === 2);
 
-  const secondHistory = llmRequests[1]!;
+  const secondHistory = llmRequests[1];
   const syncedAssistant = secondHistory.find((m) => m.role === "assistant");
   assert.ok(syncedAssistant?.content, "interrupted assistant turn must be synced into LLM context");
-  assert.match(syncedAssistant!.content!, /明天上午十点/);
-  assert.match(syncedAssistant!.content!, /被打断/);
-  assert.equal(syncedAssistant!.content!.includes("电影"), false, "unheard tail must NOT leak into LLM context");
+  assert.match(syncedAssistant.content, /明天上午十点/);
+  assert.match(syncedAssistant.content, /被打断/);
+  assert.equal(syncedAssistant.content.includes("电影"), false, "unheard tail must NOT leak into LLM context");
 
   await session.close();
   store.close();
@@ -450,8 +450,8 @@ test(
     const silencePcm = pcmBytes(16000, 0); // 1s silence
 
     // 1. Direct ONNX Silero + Smart Turn check
-    const scorer = await createSileroOnnxScorer({ modelPath: sileroPath! });
-    const st = await createSmartTurnAnalyzer({ modelPath: smartTurnPath! });
+    const scorer = await createSileroOnnxScorer({ modelPath: (sileroPath ?? assert.fail("Expected sileroPath")) });
+    const st = await createSmartTurnAnalyzer({ modelPath: (smartTurnPath ?? assert.fail("Expected smartTurnPath")) });
     const predFull = await st.predict(speechPcm);
     assert.equal(predFull.complete, true, `expected complete on full utterance, prob=${predFull.probability}`);
     assert.ok(predFull.probability > 0.7, `expected high completion prob, got ${predFull.probability}`);
@@ -463,9 +463,9 @@ test(
     let asrReceivedBytes = 0;
     const provider = createPipelineVoiceProvider({
       vadMode: "silero",
-      sileroModelPath: sileroPath!,
+      sileroModelPath: (sileroPath ?? assert.fail("Expected sileroPath")),
       smartTurn: true,
-      smartTurnModelPath: smartTurnPath!,
+      smartTurnModelPath: (smartTurnPath ?? assert.fail("Expected smartTurnPath")),
       asr: {
         id: "mock-asr",
         async transcribe(pcm) {

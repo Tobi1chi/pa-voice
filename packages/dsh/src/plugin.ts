@@ -1,3 +1,4 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import { closeSync, fchmodSync, fstatSync, ftruncateSync, openAsBlob, openSync, readFileSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -405,7 +406,7 @@ export function apply(ctx: Context, config: Config): void {
   const context: PaContextSource = {
     async load() {
       let persona = process.env.PA_PERSONA?.trim() ?? "";
-      let recent;
+      let recent: ReturnType<typeof recentSessionTurns> | undefined;
       if (config.personaFile) {
         try {
           persona = (await readFile(config.personaFile, "utf8")).trim() || persona;
@@ -532,7 +533,7 @@ export function apply(ctx: Context, config: Config): void {
   });
   const recipient = { id: "voice", priority: 100, deliver: voice.deliver };
   void ctx.inject(["paAgentmsg"], (scope) => {
-    scope.effect(() => scope.get("paAgentmsg")!.setUserRecipient(recipient));
+    scope.effect(() => (scope.get("paAgentmsg") ?? invariantFailure("Expected scope.get")).setUserRecipient(recipient));
   });
 
   ctx.effect(async () => {
@@ -580,7 +581,7 @@ export function apply(ctx: Context, config: Config): void {
           openBranch: pipelineTools ? async (id, reason, background) => {
             const host = service();
             if (!host?.openVoice) throw new Error("语音分支宿主尚未就绪");
-            const tools = pipelineTools!;
+            const tools = pipelineTools ?? invariantFailure("Expected pipelineTools");
             return host.openVoice({
               id, reason, background, hotwords: hotwordStore.list().slice(-100),
               operations: tools.list().map(({ name, description, parameters }) => ({ name, description, parameters })),

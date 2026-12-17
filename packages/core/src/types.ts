@@ -22,7 +22,7 @@ export interface VoiceCapabilities {
 export interface HistoryTurn { role: Role; text: string; }
 
 export interface VoiceBranch {
-  reply(text: string, delta: (text: string) => void, signal: AbortSignal): Promise<void | { hangUp: true }>;
+  reply(text: string, delta: (text: string) => void, signal: AbortSignal): Promise<undefined | { hangUp: true }>;
   end(transcript: string): Promise<void>;
 }
 

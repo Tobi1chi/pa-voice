@@ -49,7 +49,7 @@ test("energy VAD starts from audible PCM, waits out hangover, and explains the a
   await clock.advance(1);
   assert.equal(events.at(-1)?.type, "user.speech.stopped");
   await clock.advance(200);
-  assert.match(events.findLast((event) => event.type === "assistant.transcript")!.text, /听到你说话.*可以在下面打字/u);
+  assert.match((events.findLast((event) => event.type === "assistant.transcript") ?? assert.fail("Expected events.findLast")).text, /听到你说话.*可以在下面打字/u);
   await session.close();
 });
 
@@ -67,13 +67,14 @@ test("native and tool shapes delegate, amend and cancel, while ordinary chat sta
     await clock.advance(24);
     assert.equal(events.find(({ type }) => type === "delegation.requested"), undefined);
     await clock.advance(1);
-    const delegation = events.find((event) => event.type === "delegation.requested")!;
+    const delegation = events.find((event) => event.type === "delegation.requested");
+    assert.ok(delegation != null);
     assert.equal(delegation.task, shape === "native" ? undefined : "帮我查天气");
     await clock.advance(100);
-    assert.match(events.findLast((event) => event.type === "assistant.transcript")!.text, /我去看看/u);
+    assert.match((events.findLast((event) => event.type === "assistant.transcript") ?? assert.fail("Expected events.findLast")).text, /我去看看/u);
     session.sendText("你好");
     await clock.advance(100);
-    assert.match(events.findLast((event) => event.type === "assistant.transcript")!.text, /你好/u);
+    assert.match((events.findLast((event) => event.type === "assistant.transcript") ?? assert.fail("Expected events.findLast")).text, /你好/u);
     session.sendText("改成上海天气");
     assert.equal(events.findLast((event) => event.type === "delegation.requested")?.amends, delegation.delegationId);
     session.sendText("取消上海天气");
@@ -98,13 +99,14 @@ test("speak strips hints, keeps the bridge and result, tags 40 ms PCM, and is in
   await clock.advance(11);
   assert.equal(events.length, 1);
   await clock.advance(1);
-  const started = events.find(({ event }) => event.type === "assistant.output.started")!;
+  const started = events.find(({ event }) => event.type === "assistant.output.started");
+  assert.ok(started != null);
   assert.equal(started.at, time + 12);
   if (started.event.type !== "assistant.output.started") assert.fail("expected output start");
   assert.equal(started.event.injectId, "speak");
   await clock.advance(400);
   const heard = events.map(({ event }) => event).filter((event) => event.type === "assistant.transcript");
-  assert.match(heard.at(-1)!.text, /^对了，刚才你让我.*帮我查天气.*今天是晴天。$/u);
+  assert.match((heard.at(-1) ?? assert.fail("Expected heard.at")).text, /^对了，刚才你让我.*帮我查天气.*今天是晴天。$/u);
   assert.ok(heard.every(({ text }, index) => index === 0 || text.startsWith(heard[index - 1].text)));
   const frames = events.filter(({ event }) => event.type === "assistant.audio");
   assert.ok(frames.length > 2);
@@ -122,7 +124,7 @@ test("speak strips hints, keeps the bridge and result, tags 40 ms PCM, and is in
   const count = events.length;
   await clock.advance(200);
   assert.equal(events.length, count);
-  const done = events.at(-1)!.event;
+  const done = (events.at(-1) ?? assert.fail("Expected events.at")).event;
   assert.equal(done.type === "assistant.output.done" && done.interrupted, true);
   await session.close();
 });

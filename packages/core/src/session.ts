@@ -1,3 +1,4 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { buildInstructions, createTimers, defaultConfig, isBackchannel, isoTime, normalizedSpeech, systemClock, type VoiceConfig } from "./config.ts";
 import { createInserts } from "./inserts.ts";
@@ -99,7 +100,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
   function publishCaption(caption: CaptionView): void {
     captions.set(caption.id, caption);
     if (captions.size > Math.max(16, config.contextTurns * 2)) {
-      captions.delete(captions.keys().next().value!);
+      captions.delete((captions.keys().next().value ?? invariantFailure("Expected captions.keys")));
     }
     peer?.send({ type: "caption", ...caption });
   }
@@ -196,7 +197,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
   function sendPendingSilent(): void {
     while (connection === "live" && session && pendingSilent.length) {
       const target = session;
-      const update = pendingSilent.shift()!;
+      const update = pendingSilent.shift() ?? invariantFailure("Expected pendingSilent.shift");
       void safely("同步语音上下文", () => target.inject(update));
     }
   }
@@ -254,7 +255,8 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
     if (!turn && text) {
       const echoes = event.final && !userTakesFloor() ? textEchoes.get(text) : undefined;
       if (echoes?.length) {
-        turn = echoes.shift()!;
+        turn = echoes[0];
+        echoes.shift();
         if (!echoes.length) textEchoes.delete(text);
         echoed = true;
       } else {
@@ -461,7 +463,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
 
   function sendPendingText(): void {
     while (connection === "live" && session && pendingText.length) {
-      const turn = pendingText.shift()!;
+      const turn = pendingText.shift() ?? invariantFailure("Expected pendingText.shift");
       const { text } = turn;
       const echoes = textEchoes.get(text) ?? [];
       echoes.push(turn);

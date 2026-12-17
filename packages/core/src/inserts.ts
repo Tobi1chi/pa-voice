@@ -1,3 +1,4 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { isBackchannel, normalizedSpeech, type createTimers, type VoiceConfig } from "./config.ts";
 import type { PlaybackOutput } from "./playback.ts";
@@ -94,7 +95,7 @@ export function createInserts(options: {
       queue.splice(index, 1);
     }
     if (current?.item.task?.task === task) {
-      const item = takeCurrent()!.item;
+      const item = (takeCurrent() ?? invariantFailure("Expected takeCurrent")).item;
       quietSince = clock.now();
       resolveBound(item, result);
       interrupt();
@@ -282,7 +283,7 @@ export function createInserts(options: {
     deliveries.set(key, entry);
     if (existing) {
       entry.item = existing;
-      tasks().markDelivery(existing.task!);
+      tasks().markDelivery((existing.task ?? invariantFailure("Expected existing.task")));
     } else if (task) {
       const update = { taskId: task.task.id, revision: task.task.revision, updateId: key, kind: "result" as const,
         text: delivery.text, urgent: delivery.urgent, at: now() };

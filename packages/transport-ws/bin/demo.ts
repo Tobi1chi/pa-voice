@@ -1,3 +1,4 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -12,7 +13,7 @@ export async function startDemo({ shape, port, dataDir }: {
   dataDir?: string;
 } = {}) {
   const temporary = dataDir ? undefined : mkdtempDisposableSync(join(tmpdir(), "pa-voice-demo-"));
-  const directory = temporary?.path ?? join(dataDir!, "pa-voice");
+  const directory = temporary?.path ?? join((dataDir ?? invariantFailure("Expected dataDir")), "pa-voice");
   const store = openVoiceStore(join(directory, "voice.sqlite"));
   const token = loadOrCreateTokenIn(directory);
   const provider = createFakeProvider({ shape });
@@ -22,11 +23,12 @@ export async function startDemo({ shape, port, dataDir }: {
   let closing: Promise<void> | undefined;
 
   function close() {
-    return closing ??= Promise.all([manager.close(), transport.stop()]).then(() => {
+    closing ??= Promise.all([manager.close(), transport.stop()]).then(() => {
       delegator.dispose();
       store.close();
       temporary?.remove();
     });
+    return closing;
   }
 
   try {

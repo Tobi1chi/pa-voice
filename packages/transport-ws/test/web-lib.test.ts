@@ -141,12 +141,12 @@ test("playback ramps duck gain and flush reports final old-epoch progress before
   const samples = new Float32Array(4410);
   queue.duck(true);
   queue.render(samples);
-  assert.ok(samples[0] > 0.49 && Math.abs(samples.at(-1)! - 0.1) < 1e-5);
+  assert.ok(samples[0] > 0.49 && Math.abs((samples.at(-1) ?? assert.fail("Expected samples.at")) - 0.1) < 1e-5);
   assert.equal(reports.length, 1);
   queue.flush(5);
   assert.equal(reports.at(-1)?.epoch, 4);
   assert.equal(reports.at(-1)?.ended, false);
-  assert.ok(Math.abs(reports.at(-1)!.playedMs - 100) < 1e-8);
+  assert.ok(Math.abs((reports.at(-1) ?? assert.fail("Expected reports.at")).playedMs - 100) < 1e-8);
   queue.push({ ...id, seq: 1, pcm: pcm(100) });
   queue.render(samples);
   assert.ok(samples[0] > 0 && samples[220] === 0);

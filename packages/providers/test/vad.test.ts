@@ -53,7 +53,7 @@ test("quiet speech over a quiet room is detected (the old fixed 450 threshold mi
   const events = feed(vad, concat(noise(1000, 25), speech(1200, 300), noise(1000, 25)));
   assert.equal(events.filter((e) => e.type === "start").length, 1);
   assert.equal(ends(events).length, 1);
-  assert.equal(ends(events)[0]!.accepted, true);
+  assert.equal(ends(events)[0].accepted, true);
 });
 
 test("steady background noise does not count as speech", () => {
@@ -71,7 +71,7 @@ test("a short click does not start an utterance", () => {
 test("the start of speech is kept (pre-roll)", () => {
   const vad = new EnergyVad();
   const events = feed(vad, concat(noise(1000, 25), speech(1000, 900), noise(1000, 25)));
-  const end = ends(events)[0]!;
+  const end = ends(events)[0];
   // 1000 ms speech + 700 ms tail + ~300 ms pre-roll
   assert.ok(end.durationMs >= 1900, `durationMs=${end.durationMs}`);
 });

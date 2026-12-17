@@ -1,3 +1,4 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
@@ -163,7 +164,7 @@ export function compileToolSpec(spec: VoiceToolSpec): VoiceTool {
     run(args, ctx) {
       if (spec.exec) return runExecSpec(spec.exec, args, timeoutMs, ctx.signal);
       if (spec.http) return runHttpSpec(spec.http, args, timeoutMs, ctx.signal);
-      return runScriptSpec(spec.script!, args, timeoutMs, ctx.signal);
+      return runScriptSpec((spec.script ?? invariantFailure("Expected spec.script")), args, timeoutMs, ctx.signal);
     },
   };
 }

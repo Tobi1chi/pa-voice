@@ -1,3 +1,4 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import { defaultConfig, systemClock } from "@pa-voice/core";
 import type { Clock, ContextUpdate, VoiceProvider, VoiceProviderEvent, VoiceProviderSession } from "@pa-voice/core";
 
@@ -43,7 +44,7 @@ function voicedFrame(chars: string[], offset: number, charSamples: number): Uint
     const char = chars[Math.floor(position / charSamples)];
     if (!char || /^[\p{P}\p{Z}\s]$/u.test(char)) continue;
     const within = position % charSamples;
-    const pitch = 150 + (char.codePointAt(0)! % 11) * 5;
+    const pitch = 150 + ((char.codePointAt(0) ?? invariantFailure("Expected char.codePointAt")) % 11) * 5;
     const phase = 2 * Math.PI * pitch * within / sampleRate;
     const envelope = Math.sin(Math.PI * within / charSamples) ** 1.5;
     const sample = 3800 * envelope * (Math.sin(phase) + 0.19 * Math.sin(phase * 2) + 0.08 * Math.sin(phase * 3));

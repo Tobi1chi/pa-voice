@@ -1,3 +1,4 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { isoTime, normalizedSpeech, type createTimers, type VoiceConfig } from "./config.ts";
 import type { StoredItem, StoredTask, StoredTurn, VoiceStore } from "./store.ts";
@@ -305,7 +306,7 @@ export function createTasks(options: {
     target ??= running.length === 1 ? running[0] : undefined;
     if (target) void cancel(target, "用户说要取消");
     else if (candidates.length) silent(`请问用户想取消哪件事：${candidates.map(({ task }) => task.request).join("、")}。`);
-    else if (drafts.size === 1) cancelDraft(drafts.keys().next().value!);
+    else if (drafts.size === 1) cancelDraft((drafts.keys().next().value ?? invariantFailure("Expected drafts.keys")));
   }
 
   function cancelDraft(delegationId: string): boolean {
