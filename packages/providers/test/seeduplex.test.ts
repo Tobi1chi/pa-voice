@@ -165,8 +165,9 @@ test("maps transcripts, groups function placeholders, queues verbatim audio, and
     const itemCreates = messages.filter(({ type }) => type === "conversation.item.create");
     assert.deepEqual((itemCreates[1].items as { content: { text: string }[] }[]).map(({ content }) => content[0].text),
       ["【系统上下文】PA 已收到", "知道了。"]);
-    assert.equal((itemCreates[2].items as { content: { text: string }[] }[])[0].content[0].text, "你好");
-    assert.deepEqual(messages.find(({ type }) => type === "session.update")?.session, { instructions: "原始指令\n说中文" });
+    assert.equal((itemCreates[2].items as { content: { text: string }[] }[])[0].content[0].text, "【指令更新】说中文");
+    assert.equal((itemCreates[3].items as { content: { text: string }[] }[])[0].content[0].text, "你好");
+    assert.equal(messages.some(({ type }) => type === "session.update"), false);
     assert.deepEqual(messages.filter(({ type }) => type.endsWith(".replacement.append")).map(({ text }) => text), ["下午有雨。"]);
 
     send(ws,

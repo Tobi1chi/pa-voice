@@ -848,9 +848,8 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
 
       interface OutputRecord {
         outputId: string;
-        userMessage: ChatMessage;
-        assistantMessage?: ChatMessage;
-        committed: boolean;
+        pending?: string;
+        sent?: boolean;
         interrupted: boolean;
       }
       const outputRecords = new Map<string, OutputRecord>();
@@ -871,9 +870,12 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
       }));
       const injectedNotes: string[] = [];
 
-      function trimConversationMessages(): void {
-        while (conversationMessages.length > 40) conversationMessages.shift();
-      }
+      let lastWords = (hotwords?.list() ?? []).join("、");
+      const system: ChatMessage = { role: "system", content: [
+        instructions, VOICE_OUTPUT_RULES, lastWords && "【当前语音识别热词】" + lastWords,
+      ].filter(Boolean).join("\n\n") };
+      // Only unsubmitted playback may still be corrected in place.
+      let playback: OutputRecord | undefined;
 
       function upsertPastAssistant(outputId: string, text: string): void {
         const existing = pastAssistantEntries.find((entry) => entry.outputId === outputId);
@@ -897,22 +899,12 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         }
       }
 
-      function buildSystemPrompt(): string {
-        const parts = [instructions, VOICE_OUTPUT_RULES];
-        const words = hotwords?.list() ?? [];
-        if (words.length > 0) parts.push(`【当前语音识别热词】${words.join("、")}`);
-        if (injectedNotes.length > 0) parts.push(`【最新上下文补充】\n${injectedNotes.join("\n")}`);
-        return parts.join("\n\n");
-      }
-
-      function ensureOutputStarted(userMessage: ChatMessage, injectId?: string): string {
+      function ensureOutputStarted(injectId?: string): string {
         if (activeOutputId) return activeOutputId;
         activeOutputId = randomUUID();
         activeOutputText = "";
         rememberOutputRecord({
           outputId: activeOutputId,
-          userMessage,
-          committed: false,
           interrupted: false,
         });
         onEvent({ type: "assistant.output.started", outputId: activeOutputId, injectId });
@@ -926,6 +918,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         activeOutputId = undefined;
         activeOutputText = "";
         const record = outputRecords.get(outputId);
+        if (record && !connectOptions.branch) playback = record;
         if (!record?.interrupted) {
           upsertPastAssistant(outputId, generated);
         }
@@ -965,12 +958,23 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         const userMessage: ChatMessage = { role: "user", content: userPrompt };
 
         const branch = connectOptions.branch;
-        const workingMessages: ChatMessage[] = branch ? [] : [
-          { role: "system", content: buildSystemPrompt() },
-          ...conversationMessages,
-          userMessage,
-        ];
-
+        if (!branch) {
+          if (playback) {
+            if (playback.pending) conversationMessages.push({ role: "assistant", content: playback.pending });
+            playback.sent = true;
+            playback = undefined;
+          }
+          const words = (hotwords?.list() ?? []).join("、");
+          if (words !== lastWords) {
+            conversationMessages.push({ role: "user", content: "【当前语音识别热词】" + (words || "已清空") });
+            lastWords = words;
+          }
+          if (injectedNotes.length) {
+            conversationMessages.push({ role: "user", content: "【最新上下文补充】\n" + injectedNotes.splice(0).join("\n") });
+          }
+          conversationMessages.push(userMessage);
+        }
+        let sentSpeech = 0;
         let sentenceBuffer = "";
         let spokenSegments = 0;
         let roundHadSpeech = false;
@@ -1004,7 +1008,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         const speak = (raw: string) => {
           const segment = cleanForSpeech(raw);
           if (!segment || !hasSpeakableText(segment)) return;
-          turnOutputId = ensureOutputStarted(userMessage, injectId);
+          turnOutputId = ensureOutputStarted(injectId);
           ttsStream.sendText(segment);
           ttsUsed = true;
           roundHadSpeech = true;
@@ -1015,7 +1019,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
 
         /** 不经过 LLM 的固定说法（比如委派时的应答）：字幕和语音一起出。 */
         const speakCanned = (text: string) => {
-          turnOutputId = ensureOutputStarted(userMessage, injectId);
+          turnOutputId = ensureOutputStarted(injectId);
           activeOutputText += text;
           onEvent({ type: "assistant.transcript", outputId: turnOutputId, text: activeOutputText });
           speak(text);
@@ -1048,36 +1052,14 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
           }
           if (!turnSignal.aborted && !requested) {
             const record = turnOutputId ? outputRecords.get(turnOutputId) : undefined;
-            if (record) {
-              if (!record.committed) {
-                conversationMessages.push(record.userMessage);
-                record.committed = true;
-              }
-              if (!record.interrupted && activeOutputText.trim()) {
-                if (record.assistantMessage) {
-                  record.assistantMessage.content = activeOutputText;
-                } else {
-                  record.assistantMessage = { role: "assistant", content: activeOutputText };
-                  const idx = conversationMessages.indexOf(record.userMessage);
-                  if (idx >= 0) conversationMessages.splice(idx + 1, 0, record.assistantMessage);
-                  else conversationMessages.push(record.assistantMessage);
-                }
-              }
-              trimConversationMessages();
-            } else {
-              conversationMessages.push(userMessage);
-              if (activeOutputText.trim()) {
-                conversationMessages.push({ role: "assistant", content: activeOutputText });
-              }
-              trimConversationMessages();
-            }
+            if (record && !record.interrupted) record.pending = activeOutputText.slice(sentSpeech).trim();
             finishOutput(false, hangUp && !ttsFailed);
           }
         };
 
         const emit = (delta: string) => {
           if (turnSignal.aborted || requested) return;
-          const outputId = ensureOutputStarted(userMessage, injectId);
+          const outputId = ensureOutputStarted(injectId);
           turnOutputId = outputId;
           activeOutputText += delta;
           onEvent({ type: "assistant.transcript", outputId, text: activeOutputText });
@@ -1100,7 +1082,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
             if (turnSignal.aborted || requested) return;
 
             const result = await llm.chatStream(
-              { messages: workingMessages, tools: toolDefs, signal: turnSignal },
+              { messages: [system, ...conversationMessages], tools: toolDefs, signal: turnSignal },
               emit,
             );
 
@@ -1112,7 +1094,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
               if (roundHadSpeech) ttsStream.flush?.();
               const spokeThisRound = roundHadSpeech;
               roundHadSpeech = false;
-              workingMessages.push({
+              const batch: ChatMessage[] = [{
                 role: "assistant",
                 content: result.text || null,
                 tool_calls: result.toolCalls.map((tc) => ({
@@ -1120,14 +1102,16 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
                   type: "function",
                   function: { name: tc.name, arguments: tc.arguments },
                 })),
-              });
+              }];
               for (const tc of result.toolCalls) {
                 if (turnSignal.aborted || requested) return;
                 const toolResult = await executeToolCall(tc, turnSignal);
-                workingMessages.push({ role: "tool", tool_call_id: tc.id, content: toolResult });
+                batch.push({ role: "tool", tool_call_id: tc.id, content: toolResult });
               }
               if (turnSignal.aborted || requested) return;
 
+              conversationMessages.push(...batch);
+              sentSpeech = activeOutputText.length;
               // 只有委派/取消这类“交出去就完”的工具：不用再问一轮 LLM，
               // 当场答应一声就结束这一轮，结果之后由主 PA 回来再播。
               if (result.toolCalls.every((tc) => ASYNC_TOOLS.has(tc.name))) {
@@ -1314,7 +1298,6 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
             enqueue(() => runTurn(`【后台任务播报】请用你自己的口吻自然简洁地把下面结果告诉用户：${update.text}`, update.id));
           } else {
             injectedNotes.push(update.text);
-            if (injectedNotes.length > 10) injectedNotes.shift();
           }
           return Promise.resolve();
         },
@@ -1336,27 +1319,13 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
           upsertPastAssistant(outputId, heardText);
           if (!interrupted) return;
           record.interrupted = true;
-          if (!record.committed) {
-            conversationMessages.push(record.userMessage);
-            record.committed = true;
+          if (connectOptions.branch) return;
+          const heard = heardText.trim();
+          if (record.sent) {
+            conversationMessages.push({ role: "user", content: "【播放更正】先前的回复被打断，用户实际听到：" + (heard || "无") });
+          } else {
+            record.pending = heard ? heard + "（说到这里被打断）" : "";
           }
-          const trimmed = heardText.trim();
-          if (trimmed) {
-            const content = `${trimmed}（说到这里被打断）`;
-            if (record.assistantMessage) {
-              record.assistantMessage.content = content;
-            } else {
-              record.assistantMessage = { role: "assistant", content };
-              const idx = conversationMessages.indexOf(record.userMessage);
-              if (idx >= 0) conversationMessages.splice(idx + 1, 0, record.assistantMessage);
-              else conversationMessages.push(record.assistantMessage);
-            }
-          } else if (record.assistantMessage) {
-            const idx = conversationMessages.indexOf(record.assistantMessage);
-            if (idx >= 0) conversationMessages.splice(idx, 1);
-            record.assistantMessage = undefined;
-          }
-          trimConversationMessages();
         },
         setMuted(value) {
           muted = value;

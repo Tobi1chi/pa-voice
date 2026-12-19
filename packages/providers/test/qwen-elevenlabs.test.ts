@@ -355,7 +355,8 @@ test("pipeline provider handles VAD, FunASR, gpt-6.1-terra SSE, ElevenLabs TTS, 
       events.some((e) => e.type === "assistant.output.started" && e.injectId === "spk-1"),
       true,
     );
-    assert.match(llmRequests[2]?.messages[0]?.content ?? "", /用户刚喝了咖啡/);
+    assert.deepEqual(llmRequests[2].messages.slice(0, llmRequests[1].messages.length), llmRequests[1].messages);
+    assert.match(llmRequests[2]?.messages.at(-2)?.content ?? "", /用户刚喝了咖啡/);
 
     await session.close();
     assert.equal(events.at(-1)?.type, "closed");

@@ -124,7 +124,7 @@ export function createSeeduplexProvider(options: Options): VoiceProvider {
 
 async function connectSession(
   { apiKey, url = defaultUrl, voice = defaultVoice, connectTimeoutMs = 5_000, WebSocketImpl = WebSocket, now = Date.now }: Options,
-  { history, resumeId: previousId, onEvent, signal, instructions: initialInstructions }: VoiceConnectOptions,
+  { history, resumeId: previousId, onEvent, signal, instructions }: VoiceConnectOptions,
 ): Promise<VoiceProviderSession> {
   signal?.throwIfAborted();
   const ws = new WebSocketImpl(url, { headers: { "X-Api-Key": apiKey } });
@@ -136,7 +136,6 @@ async function connectSession(
   const outputsByQuestion = new Map<string, Output>();
   const injections = new Map<string, Promise<void>>();
   const speaks: { text: string; id: string; submitted: PromiseWithResolvers<void> }[] = [];
-  let instructions = initialInstructions;
   let resumeId: string | undefined;
   let ready = false;
   let requested = false;
@@ -240,16 +239,12 @@ async function connectSession(
       injections.set(update.id, submitted.promise);
       switch (update.mode) {
         case "silent":
+        case "instruct":
           // Mid-call injection is unverified. The documented paired-item form is for history.
           send("conversation.item.create", { items: [
-            historyItem({ role: "user", text: `【系统上下文】${update.text}` }),
+            historyItem({ role: "user", text: `【${update.mode === "silent" ? "系统上下文" : "指令更新"}】${update.text}` }),
             historyItem({ role: "assistant", text: "知道了。" }),
           ] });
-          submitted.resolve();
-          break;
-        case "instruct":
-          instructions += `\n${update.text}`;
-          send("session.update", { session: { instructions } });
           submitted.resolve();
           break;
         case "speak": {
