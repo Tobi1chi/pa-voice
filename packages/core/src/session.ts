@@ -6,7 +6,7 @@ import { createPlayback } from "./playback.ts";
 import { createTasks } from "./tasks.ts";
 import type { StoredTurn, VoiceStore } from "./store.ts";
 import type {
-  AudioPeer, CaptionView, Clock, ConnectionState, ContextUpdate, Delegator, DeliveryResult, Floor, PaContextSource,
+  AudioPeer, CaptionView, Clock, ConfirmedTurn, ConnectionState, ContextUpdate, Delegator, DeliveryResult, Floor, PaContextSource,
   PeerEvent, PeerHello, TaskView, UserDelivery, VoiceProvider, VoiceProviderEvent, VoiceProviderSession,
 } from "./types.ts";
 
@@ -117,6 +117,21 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
         role: turn.role, id, text: turn.heardText, final: true, ...(turn.interrupted && { interrupted: true }),
       });
     }
+  }
+
+  const confirmTurn = delegator.confirmTurn;
+  function deliverTurn(turn: ConfirmedTurn): void {
+    if (!confirmTurn) return;
+    void safely("同步通话记录", async () => {
+      await confirmTurn(conversationId, turn);
+      store.deliveredTurn(turn.id);
+    });
+  }
+  if (confirmTurn) for (const turn of store.confirmedTurns(conversationId, true)) deliverTurn(turn);
+
+  function confirm(turn: StoredTurn, text: string): void {
+    if ((!confirmTurn && !branch) || !text.trim() || !store.confirmTurn(turn.id, text)) return;
+    deliverTurn({ id: turn.id, role: turn.role, text, at: turn.at });
   }
 
   function recordUser(text: string): StoredTurn {
@@ -269,6 +284,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
         turn.text = turn.heardText = text;
         store.saveTurn(turn);
       }
+      if (event.final) confirm(turn, text);
       if (!echoed) publishCaption({ role: "user", id: `user:${turn.id}`, text, final: event.final });
     }
     if (echoed) return;
@@ -305,7 +321,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
 
   const playback = createPlayback({
     store, conversationId, clock, timers, outputRate: capabilities.outputRate,
-    caption: publishCaption, changed: refresh,
+    caption: publishCaption, changed: refresh, confirmed: confirm,
     heard(output, heardText) {
       session?.syncAssistantOutput?.(output.id, heardText, output.interrupted);
     },
@@ -373,7 +389,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
         case "assistant.output.done":
           if (event.hangUp && !event.interrupted && playback.isPlaying(event.outputId)) farewell = event.outputId;
           if (event.interrupted && playback.isPlaying(event.outputId)) halt("cut", peer, capabilities.bargeIn === "model");
-          else playback.done(event.outputId, event.interrupted);
+          else playback.done(event.outputId, event.interrupted, event.spokenText);
           break;
         case "delegation.requested": tasks.request(event); break;
         case "delegation.cancel": tasks.cancelFromProvider(event); break;
@@ -425,6 +441,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
           keepCallOpen();
           const turn = recordUser(text);
           userItems.set(key, turn);
+          confirm(turn, text);
           publishCaption({ role: "user", id: `user:${turn.id}`, text, final: true });
           inserts.blockFallback();
           if (playback.playing) halt("cut");
@@ -659,7 +676,9 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
     store.endConversation(conversationId, endedAt, reason);
     const archive = {
       conversationId, startedAt, endedAt, reason, tasks: tasks.views(),
-      turns: store.getTurns(conversationId).filter(({ heardText }) => heardText)
+      turns: branch || confirmTurn
+        ? store.confirmedTurns(conversationId).map(({ role, text, at }) => ({ role, text, at, interrupted: false }))
+        : store.getTurns(conversationId).filter(({ heardText }) => heardText)
         .map(({ role, heardText: text, at, interrupted }) => ({ role, text, at, interrupted })),
     };
     publishState();

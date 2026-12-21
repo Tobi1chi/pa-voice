@@ -277,7 +277,7 @@ interface VoiceHost {
 
 - **语音模型只是嘴和耳朵。** 它的指令由三段拼成：PA 人设（和主 PA 同一份）、当前上下文（最近几轮主会话、没结束的事）、委派规则。规则要点：事实、日程、记忆、要办的事一律交后面；没结果前不猜；不自称另一个助手；说“我去看看”，不说“我让助理去”。
 - **委派是主人的消息。** `userMessage({ channel: "voice" })` 进同一个主 PA 会话（GT-24），带最近几轮语音转写，主 PA 知道刚才在聊什么。
-- **没委派的闲聊也回到主 PA。** 通话结束 `archive`：DSH 版用 `agent.inject`（不叫醒）放进主会话；paAgentmsg 版 `publish({ kind: "voice.ended", asked: false })`，正文用 `refs: ["voice:<id>"]`。pa-mem 从主会话照常写记忆。
+- **没委派的闲聊也回到主 PA。** 支持 `appendContext` 的 paAgentmsg 按通话和记录编号去重。用户输入取最终转写或通话内文字。回复要求播放结束回执覆盖完整音频，Pipeline 使用实际送往语音合成的文本。WebRTC 桥接队列只确认输出进度。Pipeline 挂断后归档确认记录并关闭话题，原生语音供应商仍发布 `voice.ended` 状态。没有 paAgentmsg 的独立 DSH 宿主沿用原有挂断交接。
 - **存档** `PA_DATA_DIR/pa-voice/voice.sqlite`：会话、逐句转写（助手句分“生成的”和“听到的”）、任务、更新、送达。默认不存音频。
 
 ### 5.1 paAgentmsg 版 Delegator
@@ -289,6 +289,7 @@ interface VoiceHost {
 | `cancel` | 发一条“刚才那件事不用了：…”，带 `cancels`，返回 `requested`，本地压住 |
 | 紧急程度 | pa-agentmsg 给主 PA 的回复都标 `urgent`；在语音里按普通结果等空档，不打断自己。提醒类保留原来的紧急标记 |
 | `recover` | 重新登记等待，不重发 |
+| `confirmTurn` | `appendContext` 静默提交确认记录。重新接续通话时补交缺少回执的记录。 |
 
 ### 5.2 DSH 主会话版 Delegator（没装 paAgentmsg 时）
 

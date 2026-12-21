@@ -89,7 +89,7 @@ Vendor credentials must be placed manually in `<dataDir>/config.json` (`0600` pe
 - **Result insertion**: Waits until both user and PA finish speaking plus a short silence; speaks one result at a time; adds a natural transition after long delays; replays once if interrupted before 60% playback (≥60% counts as heard); deduplicates repeated results.
 - **Proactive speech**: Reminders and external notifications can speak into an active call; `delivered: true` is returned only once the user actually hears it, otherwise `pa-agentmsg` falls back to another channel.
 - **Reconnect & handoff**: Web clients can resume within 30 s; vendor disconnects auto-reconnect with backoff; PA restarts re-queue unspoken results without re-running tasks. Another device with a resume token can take over the call (a dedicated "Transfer to phone" button is not yet implemented in the web UI).
-- **Archiving**: Stores turn-by-turn transcripts, tasks, and delivery records, recording only the portion of assistant speech the user actually heard. No audio is stored. On hangup, injects a non-waking summary into the main PA.
+- **Continuity**. Agent Message silently appends final user transcripts and replies with complete playback receipts to the main session. Partial or estimated playback stays local. WebRTC receipts come from the bridge queue and cannot verify playback on the phone. By default the archive stores text, tasks, and receipts only.
 
 ## Test Results
 

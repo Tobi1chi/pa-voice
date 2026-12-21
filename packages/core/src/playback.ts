@@ -14,6 +14,8 @@ export interface PlaybackOutput {
   playedMs: number;
   seq: number;
   ended: boolean;
+  acknowledged?: boolean;
+  spokenText?: string;
   done: boolean;
   interrupted: boolean;
   settled: boolean;
@@ -29,6 +31,7 @@ export function createPlayback(options: {
   outputRate: number;
   caption: (caption: CaptionView) => void;
   settled: (output: PlaybackOutput) => void;
+  confirmed?: (turn: StoredTurn, text: string) => void;
   heard?: (output: PlaybackOutput, heardText: string) => void;
   changed: () => void;
 }) {
@@ -81,6 +84,14 @@ export function createPlayback(options: {
         final: output.done || output.settled, ...(output.interrupted && { interrupted: true }),
       });
     }
+  }
+
+  // A local timeout can release the playback queue. Only an explicit
+  // complete peer receipt confirms a transcript for the parent session.
+  function confirm(output: PlaybackOutput): void {
+    const text = output.spokenText ?? output.turn?.text;
+    if (output.acknowledged && output.turn && text && !output.interrupted)
+      options.confirmed?.(output.turn, text);
   }
 
   function endFrames(output: PlaybackOutput): void {
@@ -148,11 +159,13 @@ export function createPlayback(options: {
       if (output) {
         updateTurn(output, text, !output.interrupted);
         if (output.settled) heard?.(output, output.turn?.heardText ?? "");
+        confirm(output);
       }
     },
-    done(id: string, interrupted: boolean): void {
+    done(id: string, interrupted: boolean, spokenText?: string): void {
       const output = outputs.get(id);
       if (!output || output.done) return;
+      output.spokenText = spokenText;
       endFrames(output);
       if (output.settled) return;
       if (interrupted || output.firstFrame === undefined) {
@@ -171,6 +184,11 @@ export function createPlayback(options: {
       if (event.epoch !== epoch && output.settled && !output.interrupted) return;
       const previous = output.playedMs;
       output.playedMs = Math.max(previous, Math.min(event.playedMs, output.totalMs));
+      if (event.epoch === epoch && event.ended && output.done && output.totalMs > 0 &&
+          Math.round(output.playedMs * outputRate / 1000) >= Math.round(output.totalMs * outputRate / 1000)) {
+        output.acknowledged = true;
+        confirm(output);
+      }
       if (event.epoch === epoch && event.ended && output.firstFrame !== undefined && !output.settled) {
         finish(output, false, true);
         scheduleFallback();

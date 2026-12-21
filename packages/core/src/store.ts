@@ -1,7 +1,7 @@
 import { closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { DelegationTask, DelegationUpdate, DeliveryResult, Role, TaskView, UndeliveredResult, UserDelivery } from "./types.ts";
+import type { ConfirmedTurn, DelegationTask, DelegationUpdate, DeliveryResult, Role, TaskView, UndeliveredResult, UserDelivery } from "./types.ts";
 
 export interface VoiceTurn {
   role: Role;
@@ -68,6 +68,9 @@ export class VoiceStore {
         text TEXT NOT NULL, heardText TEXT NOT NULL, interrupted INTEGER NOT NULL, at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS turns_conversation ON turns(conversationId, id);
+      CREATE TABLE IF NOT EXISTS confirmed_turns (
+        turnId INTEGER PRIMARY KEY REFERENCES turns(id), text TEXT NOT NULL, delivered INTEGER DEFAULT 0
+      );
       CREATE TABLE IF NOT EXISTS tasks (
         conversationId TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL,
         PRIMARY KEY(conversationId, id)
@@ -131,6 +134,20 @@ export class VoiceStore {
   saveTurn(turn: StoredTurn): void {
     this.#db.prepare("UPDATE turns SET text = ?, heardText = ?, interrupted = ? WHERE id = ?")
       .run(turn.text, turn.heardText, Number(turn.interrupted), turn.id);
+  }
+
+  confirmTurn(id: number, text: string): boolean {
+    return !!this.#db.prepare("INSERT OR IGNORE INTO confirmed_turns(turnId,text) VALUES(?,?)").run(id, text).changes;
+  }
+
+  deliveredTurn(id: number): void {
+    if (!this.#closed) this.#db.prepare("UPDATE confirmed_turns SET delivered=1 WHERE turnId=?").run(id);
+  }
+
+  confirmedTurns(conversationId: string, pendingOnly = false): ConfirmedTurn[] {
+    return this.#db.prepare(`SELECT t.id, t.role, c.text, t.at FROM turns t JOIN confirmed_turns c ON c.turnId=t.id
+      WHERE t.conversationId=? AND (?=0 OR c.delivered=0) ORDER BY t.id`)
+      .all(conversationId, +pendingOnly) as unknown as ConfirmedTurn[];
   }
 
   readTasks(conversationId: string): StoredTask[] {

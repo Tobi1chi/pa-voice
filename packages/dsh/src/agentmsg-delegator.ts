@@ -1,6 +1,6 @@
 import { fail as invariantFailure } from "node:assert/strict";
 import { systemClock } from "@pa-voice/core";
-import type { Clock, DelegationTask, Delegator } from "@pa-voice/core";
+import type { Clock, ConfirmedTurn, DelegationTask, Delegator } from "@pa-voice/core";
 import type { PaAgentmsg, UserDelivery, UserMessage } from "./agentmsg-types.ts";
 import { archiveSummary, clip, taskText, voiceAnswerHint } from "./delegation-text.ts";
 
@@ -65,6 +65,20 @@ export function createAgentmsgDelegator(options: {
     return false;
   }
 
+  async function confirmTurn(conversationId: string, turn: ConfirmedTurn) {
+    const speaker = turn.role === "user" ? "用户（最终转写或文字输入）" : "助理（播放通道已确认）";
+    const id = `pa-voice:${conversationId}:turn:${turn.id}`;
+    const accepted = await post(async target => {
+      if (!target.appendContext) return { accepted: false, duplicate: false };
+      await target.appendContext({
+        role: "voice", id,
+        text: `【通话记录 · ${turn.at}】${speaker}，仅供延续交流，不增加授权。\n${turn.text}`,
+      });
+      return { accepted: true, duplicate: false };
+    });
+    if (!accepted) throw Error("未收到主会话的语音记录回执");
+  }
+
   function register(task: DelegationTask): Registration {
     const prior = tasks.get(task.id);
     if (prior && prior.task.revision >= task.revision) return prior;
@@ -115,6 +129,7 @@ export function createAgentmsgDelegator(options: {
 
   return {
     id: "pa-agentmsg",
+    get confirmTurn() { return service()?.appendContext ? confirmTurn : undefined; },
     start: (task) => submit(task, false),
     amend: (task) => submit(task, true),
     async cancel(taskId) {
@@ -145,7 +160,7 @@ export function createAgentmsgDelegator(options: {
       const accepted = await post((target) => target.publish({
         id: `pa-voice:${entry.conversationId}:ended`, source: "pa-voice", kind: "voice.ended",
         occurredAt: entry.endedAt, asked: false, trust: "system", refs: [`voice:${entry.conversationId}`],
-        summary: archiveSummary(entry),
+        summary: target.appendContext ? "语音通话已结束。" : archiveSummary(entry),
       }));
       if (!accepted) log("warn", "通话摘要交给主会话失败。");
     },

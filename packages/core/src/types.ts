@@ -77,7 +77,7 @@ export type VoiceProviderEvent =
   | { type: "assistant.audio"; outputId: string; pcm: Uint8Array }
   /** text is the whole output so far. */
   | { type: "assistant.transcript"; outputId: string; text: string }
-  | { type: "assistant.output.done"; outputId: string; interrupted: boolean; hangUp?: true }
+  | { type: "assistant.output.done"; outputId: string; interrupted: boolean; hangUp?: true; spokenText?: string }
   | { type: "delegation.requested"; delegationId: string; task?: string; amends?: string }
   | { type: "delegation.cancel"; delegationId?: string; hint?: string }
   | { type: "usage"; seconds?: number; inputTokens?: number; outputTokens?: number }
@@ -170,7 +170,14 @@ export interface ConversationArchive {
   tasks: TaskView[];
 }
 
+export interface ConfirmedTurn extends HistoryTurn {
+  id: number;
+  at: string;
+}
+
 export interface Delegator {
+  /** Final user utterance or output with an explicit complete playback receipt. */
+  confirmTurn?(conversationId: string, turn: ConfirmedTurn): Promise<void>;
   readonly id: string;
   /** Idempotent on task.id + task.revision. */
   start(task: DelegationTask, sink: DelegationSink): Promise<{ accepted: boolean; detail?: string }>;

@@ -911,7 +911,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         return activeOutputId;
       }
 
-      function finishOutput(interrupted: boolean, hangUp = false): void {
+      function finishOutput(interrupted: boolean, hangUp = false, spokenText?: string): void {
         if (!activeOutputId) return;
         const outputId = activeOutputId;
         const generated = activeOutputText;
@@ -922,7 +922,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         if (!record?.interrupted) {
           upsertPastAssistant(outputId, generated);
         }
-        onEvent({ type: "assistant.output.done", outputId, interrupted, ...(hangUp && { hangUp: true as const }) });
+        onEvent({ type: "assistant.output.done", outputId, interrupted, ...(spokenText !== undefined && { spokenText }), ...(hangUp && { hangUp: true as const }) });
       }
 
       async function executeToolCall(call: AccumulatedToolCall, turnSignal: AbortSignal): Promise<string> {
@@ -977,6 +977,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         let sentSpeech = 0;
         let sentenceBuffer = "";
         let spokenSegments = 0;
+        let spokenText = "";
         let roundHadSpeech = false;
         let ttsUsed = false;
         let ttsEnded = false;
@@ -1010,6 +1011,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
           if (!segment || !hasSpeakableText(segment)) return;
           turnOutputId = ensureOutputStarted(injectId);
           ttsStream.sendText(segment);
+          spokenText += segment;
           ttsUsed = true;
           roundHadSpeech = true;
           spokenSegments += 1;
@@ -1053,7 +1055,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
           if (!turnSignal.aborted && !requested) {
             const record = turnOutputId ? outputRecords.get(turnOutputId) : undefined;
             if (record && !record.interrupted) record.pending = activeOutputText.slice(sentSpeech).trim();
-            finishOutput(false, hangUp && !ttsFailed);
+            finishOutput(false, hangUp && !ttsFailed, ttsFailed ? "" : spokenText);
           }
         };
 
