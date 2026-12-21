@@ -53,11 +53,11 @@ const TRAILING_CLOSERS = new Set(["”", "’", "」", "』", "）", ")", "\"", 
  * 半角句点只在后面跟空白时才切，避免把“46.5”“v2.5”拆成两段；
  * 流式时缓冲区末尾的句点先不切，等下一个字到了再判断。
  */
-export function findSentenceEnd(text: string, final = false): number {
+export function findSentenceEnd(text: string, final = false, splitOnEllipsis = true): number {
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     let boundary = HARD_BOUNDARY.has(ch);
-    if (!boundary && ch === "…") boundary = true;
+    if (splitOnEllipsis && ch === "…") boundary = true;
     if (!boundary && ch === ".") {
       const next = text[i + 1];
       if (next === undefined) boundary = final;
@@ -185,6 +185,7 @@ export interface TtsStream {
 
 export interface TtsAdapter {
   readonly id: string;
+  readonly flushFirstTwoSentences?: boolean;
   openStream(ctx: {
     signal: AbortSignal;
     onAudio(pcm: Uint8Array): void;
@@ -509,6 +510,7 @@ export function createElevenLabsTtsAdapter(options: {
 
   return {
     id: `elevenlabs-tts:${modelId}`,
+    flushFirstTwoSentences: true,
     openStream({ signal, onAudio, onError }) {
       const base = baseUrl.replace(/\/+$/, "");
       const query = new URLSearchParams({ model_id: modelId, output_format: `pcm_${outputRate}` });
@@ -977,6 +979,7 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
         let sentSpeech = 0;
         let sentenceBuffer = "";
         let spokenSegments = 0;
+        const initialFlushCount = tts.flushFirstTwoSentences ? 2 : 1;
         let spokenText = "";
         let roundHadSpeech = false;
         let ttsUsed = false;
@@ -1015,8 +1018,8 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
           ttsUsed = true;
           roundHadSpeech = true;
           spokenSegments += 1;
-          // 第一句马上出声，后面的交给服务端按自己的节奏攒句，语调更连贯。
-          if (spokenSegments === 1) ttsStream.flush?.();
+          // 第二句提前合成，避免首句播完后等待服务端攒够文字。
+          if (spokenSegments <= initialFlushCount) ttsStream.flush?.();
         };
 
         /** 不经过 LLM 的固定说法（比如委派时的应答）：字幕和语音一起出。 */
@@ -1029,7 +1032,8 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
 
         const flushSentences = (forceAll: boolean) => {
           while (sentenceBuffer.length > 0) {
-            const end = findSentenceEnd(sentenceBuffer, forceAll);
+            // 让“嗯……”和后面的正文一起合成，避免单独占掉一次 flush。
+            const end = findSentenceEnd(sentenceBuffer, forceAll, !tts.flushFirstTwoSentences);
             if (end > 0) {
               const segment = sentenceBuffer.slice(0, end);
               sentenceBuffer = sentenceBuffer.slice(end);
@@ -1093,7 +1097,9 @@ export function createPipelineVoiceProvider(options: PipelineProviderOptions): V
             if (result.toolCalls.length > 0) {
               // 工具前说的那句（“好，我看看”）先念出来，别等工具跑完。
               flushSentences(true);
-              if (roundHadSpeech) ttsStream.flush?.();
+              if (roundHadSpeech && (!tts.flushFirstTwoSentences || spokenSegments > initialFlushCount)) {
+                ttsStream.flush?.();
+              }
               const spokeThisRound = roundHadSpeech;
               roundHadSpeech = false;
               const batch: ChatMessage[] = [{
