@@ -5,7 +5,7 @@ import { SessionSeq } from "@deepseek-ai/dsh-session";
 import type { Session, TurnEndReason, UserMessage } from "@deepseek-ai/dsh-session";
 import { systemClock } from "@pa-voice/core";
 import type { Clock, DelegationSink, DelegationTask, DelegationUpdate, Delegator, HistoryTurn } from "@pa-voice/core";
-import { archiveTranscript, taskText } from "./delegation-text.ts";
+import { taskText } from "./delegation-text.ts";
 
 // Resolve from the DSH host so pnpm's isolated layout uses the message factory from its agent.
 const hostRequire = createRequire(import.meta.resolve("@deepseek-ai/dsh-agent"));
@@ -175,9 +175,6 @@ export function createSessionDelegator(options: {
         else if (answer?.text) update(task, sink, "result", answer.text);
         else update(task, sink, "failed", "刚才重启了一下，那件事没做完，要我重新来吗？");
       }
-    },
-    async archive(entry) {
-      if (entry.turns.some(({ role }) => role === "user")) inject(archiveTranscript(entry));
     },
     async undelivered(result) {
       inject(`语音通话里还没来得及说这件事的结果。\n${result.request ? `主人问：${result.request}\n` : ""}结果：${result.text}`);

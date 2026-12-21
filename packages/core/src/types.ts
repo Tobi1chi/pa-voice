@@ -23,7 +23,7 @@ export interface HistoryTurn { role: Role; text: string; }
 
 export interface VoiceBranch {
   reply(text: string, delta: (text: string) => void, signal: AbortSignal): Promise<undefined | { hangUp: true }>;
-  end(transcript: string): Promise<void>;
+  end(turns: readonly HistoryTurn[]): Promise<void>;
 }
 
 export interface VoiceConnectOptions {
@@ -176,8 +176,6 @@ export interface ConfirmedTurn extends HistoryTurn {
 }
 
 export interface Delegator {
-  /** Final user utterance or output with an explicit complete playback receipt. */
-  confirmTurn?(conversationId: string, turn: ConfirmedTurn): Promise<void>;
   readonly id: string;
   /** Idempotent on task.id + task.revision. */
   start(task: DelegationTask, sink: DelegationSink): Promise<{ accepted: boolean; detail?: string }>;

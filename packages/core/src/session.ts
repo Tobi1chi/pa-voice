@@ -6,7 +6,7 @@ import { createPlayback } from "./playback.ts";
 import { createTasks } from "./tasks.ts";
 import type { StoredTurn, VoiceStore } from "./store.ts";
 import type {
-  AudioPeer, CaptionView, Clock, ConfirmedTurn, ConnectionState, ContextUpdate, Delegator, DeliveryResult, Floor, PaContextSource,
+  AudioPeer, CaptionView, Clock, ConnectionState, ContextUpdate, Delegator, DeliveryResult, Floor, PaContextSource,
   PeerEvent, PeerHello, TaskView, UserDelivery, VoiceProvider, VoiceProviderEvent, VoiceProviderSession,
 } from "./types.ts";
 
@@ -119,19 +119,9 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
     }
   }
 
-  const confirmTurn = delegator.confirmTurn;
-  function deliverTurn(turn: ConfirmedTurn): void {
-    if (!confirmTurn) return;
-    void safely("同步通话记录", async () => {
-      await confirmTurn(conversationId, turn);
-      store.deliveredTurn(turn.id);
-    });
-  }
-  if (confirmTurn) for (const turn of store.confirmedTurns(conversationId, true)) deliverTurn(turn);
-
+  // Keep receipts local through reconnects. The Voice branch receives them once at hangup.
   function confirm(turn: StoredTurn, text: string): void {
-    if ((!confirmTurn && !branch) || !text.trim() || !store.confirmTurn(turn.id, text)) return;
-    deliverTurn({ id: turn.id, role: turn.role, text, at: turn.at });
+    if (text.trim()) store.confirmTurn(turn.id, text);
   }
 
   function recordUser(text: string): StoredTurn {
@@ -674,12 +664,17 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
     const handoffs = inserts.close(reason);
     const endedAt = now();
     store.endConversation(conversationId, endedAt, reason);
-    const archive = {
-      conversationId, startedAt, endedAt, reason, tasks: tasks.views(),
-      turns: branch || confirmTurn
-        ? store.confirmedTurns(conversationId).map(({ role, text, at }) => ({ role, text, at, interrupted: false }))
-        : store.getTurns(conversationId).filter(({ heardText }) => heardText)
-        .map(({ role, heardText: text, at, interrupted }) => ({ role, text, at, interrupted })),
+    const archive = async () => {
+      if (branch) {
+        const turns = store.confirmedTurns(conversationId).map(({ role, text }) => ({ role, text }));
+        const voice = await branch;
+        return voice.end(turns);
+      }
+      return delegator.archive?.({
+        conversationId, startedAt, endedAt, reason, tasks: tasks.views(),
+        turns: store.getTurns(conversationId).filter(({ heardText }) => heardText)
+          .map(({ role, heardText: text, at, interrupted }) => ({ role, text, at, interrupted })),
+      });
     };
     publishState();
     const target = peer;
@@ -688,11 +683,7 @@ export function createVoiceSession(options: SessionOptions): VoiceSession {
     void Promise.all([
       ...handoffs,
       safely("关闭语音连接", () => previous?.close()),
-      safely("存档通话", async () => {
-        if (!branch) return delegator.archive?.(archive);
-        const voice = await branch;
-        await voice.end(archive.turns.map(t => t.role + ": " + t.text + (t.interrupted ? "（被打断）" : "")).join("\n"));
-      }),
+      safely("存档通话", archive),
       safely("通知通话结束", () => options.onEnded?.(reason)),
     ]).then(() => resolve());
     return closing;

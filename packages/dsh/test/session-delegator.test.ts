@@ -112,7 +112,7 @@ test("DSH cancellation suppresses unstarted or running work; an aborted turn rep
   assert.deepEqual(updates.map(({ taskId, kind }) => [taskId, kind]), [["aborted", "cancelled"]]);
 });
 
-test("DSH recovers answers from the log, never resubmits and injects the archive without waking", async (t) => {
+test("DSH recovers answers from the log without resubmitting or injecting the archive", async (t) => {
   const host = fakeHost();
   const previous = createSessionDelegator({ ctx: host.ctx, agent: () => host.agent });
   await previous.start(task(), { update() {} });
@@ -134,8 +134,7 @@ test("DSH recovers answers from the log, never resubmits and injects the archive
   ]);
   await resumed.archive?.(archive);
   assert.equal(host.followups.length, 1);
-  assert.equal(host.injects.length, 1);
-  assert.match(text(host.injects[0]), /语音通话约.*\n主人：帮我查周四的航班/u);
+  assert.equal(host.injects.length, 0);
   host.messages.push({ role: "system", content: [{ type: "text", text: "不应带入" }] }, {
     role: "assistant", content: [{ type: "text", text: "上一件事处理好了" }, { type: "thinking", text: "不应带入" }],
   });

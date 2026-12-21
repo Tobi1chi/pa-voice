@@ -44,7 +44,6 @@ export interface UserRecipient {
 interface Receipt { accepted: boolean; duplicate: boolean; }
 
 export interface PaAgentmsg {
-  appendContext?(input: { role: "voice"; id: string; text: string }): Promise<string>;
   openVoice?(call: {
     hotwords?: string[];
     id: string; reason?: string;

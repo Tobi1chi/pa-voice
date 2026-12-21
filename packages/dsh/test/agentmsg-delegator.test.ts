@@ -33,7 +33,8 @@ test("agentmsg starts with stable ids, retries missing receipts and accepts a du
   assert.equal(first.id, "pa-voice:one:1");
   assert.equal(first.channel, "voice");
   assert.equal(first.conversation, "call");
-  assert.match(first.text, /^帮我查周四的航班\n（正在语音通话。刚才聊到：.*从上海出发.*\n主人正在语音通话.*Markdown/u);
+  assert.match(first.text, /^帮我查周四的航班\n主人正在语音通话.*Markdown/u);
+  assert.doesNotMatch(first.text, /从上海出发/u);
   assert.equal(first.text.split(request.request).length, 2);
   assert.match(first.text, /直接给出答案，别先说要去查/u);
   adapter.dispose();
@@ -104,7 +105,7 @@ test("agentmsg archives user calls and hands off unheard task results", async ()
   assert.equal(event.asked, false);
   assert.equal(event.trust, "system");
   assert.deepEqual(event.refs, ["voice:call"]);
-  assert.match(event.summary, /1 分 38 秒.*查周四的航班.*上午九点有一班/u);
+  assert.equal(event.summary, "语音通话已结束。");
   assert.ok(event.summary.length <= 500);
   await adapter.undelivered?.({ taskId: "one", conversationId: "call", key: "answer", text: "九点有一班", reason: "timeout" });
   assert.equal(fake.events[2].asked, true);
