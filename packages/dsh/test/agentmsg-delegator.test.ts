@@ -33,10 +33,10 @@ test("agentmsg starts with stable ids, retries missing receipts and accepts a du
   assert.equal(first.id, "pa-voice:one:1");
   assert.equal(first.channel, "voice");
   assert.equal(first.conversation, "call");
-  assert.match(first.text, /^帮我查周四的航班\n主人正在语音通话.*Markdown/u);
+  assert.equal(first.text, "【通话转交·正文用一两句口语作答】帮我查周四的航班");
   assert.doesNotMatch(first.text, /从上海出发/u);
   assert.equal(first.text.split(request.request).length, 2);
-  assert.match(first.text, /直接给出答案，别先说要去查/u);
+  assert.doesNotMatch(first.text, /Markdown|别先说/u);
   adapter.dispose();
   assert.equal(clock.pending, 0);
 });
@@ -80,7 +80,7 @@ test("agentmsg registers recoveries, distinguishes superseded ids and learns top
   assert.equal(fake.messages[1].id, "pa-voice:two:cancel");
   assert.equal(fake.messages[1].replyToKey, "pa-voice:two:2");
   assert.equal(fake.messages[1].cancels, "pa-voice:two:2");
-  assert.match(fake.messages[1].text, /刚才那件事不用了：改成周五\n主人正在语音通话/u);
+  assert.match(fake.messages[1].text, /^【通话转交.*】已取消“改成周五”。$/u);
   assert.equal(adapter.match(delivery()), undefined);
   assert.deepEqual(adapter.match(delivery({ inReplyTo: "pa-voice:two:2" })), { taskId: "two" });
 });

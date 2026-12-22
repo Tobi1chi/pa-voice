@@ -5,7 +5,11 @@ import { SessionSeq } from "@deepseek-ai/dsh-session";
 import type { Session, TurnEndReason, UserMessage } from "@deepseek-ai/dsh-session";
 import { systemClock } from "@pa-voice/core";
 import type { Clock, DelegationSink, DelegationTask, DelegationUpdate, Delegator, HistoryTurn } from "@pa-voice/core";
-import { taskText } from "./delegation-text.ts";
+import { clip, taskText } from "./delegation-text.ts";
+
+declare module "@deepseek-ai/dsh-llm" {
+  interface MessageSourceMap { "pa-voice": { kind: "pa-voice"; form: "notice"; summary: string } }
+}
 
 // Resolve from the DSH host so pnpm's isolated layout uses the message factory from its agent.
 const hostRequire = createRequire(import.meta.resolve("@deepseek-ai/dsh-agent"));
@@ -144,7 +148,10 @@ export function createSessionDelegator(options: {
 
   function inject(text: string): void {
     try {
-      if (!disposed) getAgent()?.inject(userMessage(text));
+      if (!disposed) getAgent()?.inject(createUserMessage({
+        source: { kind: "pa-voice", form: "notice", summary: "通话未播结果" },
+        content: [{ type: "text", text }],
+      }));
     } catch {
       log("warn", "语音通话内容没能存入主会话。");
     }
@@ -177,7 +184,8 @@ export function createSessionDelegator(options: {
       }
     },
     async undelivered(result) {
-      inject(`语音通话里还没来得及说这件事的结果。\n${result.request ? `主人问：${result.request}\n` : ""}结果：${result.text}`);
+      const request = result.request ? clip(result.request, 80) + "\n" : "";
+      inject("【通话未播结果】" + request + clip(result.text, 500));
     },
     async dispose() {
       disposed = true;

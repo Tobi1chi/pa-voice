@@ -70,12 +70,12 @@ test("DSH collects the last assistant text of the claimed turn and amends by ste
   await adapter.start(task("two"), sink);
   assert.equal(host.followups.length, 2);
   assert.equal(host.followups[0].source.kind, "user");
-  assert.match(text(host.followups[0]), /^帮我查周四的航班\n主人正在语音通话.*Markdown/u);
+  assert.equal(text(host.followups[0]), "【通话转交·正文用一两句口语作答】帮我查周四的航班");
   host.claim(host.followups[0], 11);
   host.say(11, "原请求的初步情况");
   await adapter.amend(task("one", 2, "改成周五"), sink);
   assert.equal(host.steers.length, 1);
-  assert.match(text(host.steers[0]), /更正.*改成周五\n主人正在语音通话/u);
+  assert.match(text(host.steers[0]), /^【通话转交.*】更正.*改成周五$/u);
   host.claim(host.steers[0], 11);
   host.say(11, "周五初步查到了");
   host.say(11, "周五上午有两班。");
@@ -135,6 +135,10 @@ test("DSH recovers answers from the log without resubmitting or injecting the ar
   await resumed.archive?.(archive);
   assert.equal(host.followups.length, 1);
   assert.equal(host.injects.length, 0);
+  await resumed.undelivered?.({taskId: "one", conversationId: "call", key: "answer", text: "口头结果", reason: "timeout"});
+  assert.equal(host.injects[0].source.kind, "pa-voice");
+  assert.equal(text(host.injects[0]), "【通话未播结果】口头结果");
+  assert.equal(host.followups.length, 1);
   host.messages.push({ role: "system", content: [{ type: "text", text: "不应带入" }] }, {
     role: "assistant", content: [{ type: "text", text: "上一件事处理好了" }, { type: "thinking", text: "不应带入" }],
   });

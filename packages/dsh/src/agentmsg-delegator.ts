@@ -128,7 +128,7 @@ export function createAgentmsgDelegator(options: {
       const accepted = await post((target) => target.userMessage({
         id, channel: "voice", conversation: task.conversationId, at: now(), attachments: [],
         replyToKey: original, cancels: original,
-        text: `刚才那件事不用了：${task.request}\n${voiceAnswerHint}`,
+        text: voiceAnswerHint + "已取消“" + clip(task.request, 80) + "”。",
       }));
       return { status: accepted ? "requested" : "unknown" };
     },
@@ -153,7 +153,7 @@ export function createAgentmsgDelegator(options: {
       const accepted = await post((target) => target.publish({
         id: `${handoffPrefix}${result.conversationId}:${result.key}`, source: "pa-voice",
         kind: "voice.undelivered", occurredAt: now(), asked: true, trust: "system",
-        refs: [`voice:${result.conversationId}`], summary: clip(`语音通话里还没说到这条结果：${result.text}`, 500),
+        refs: [`voice:${result.conversationId}`], summary: clip(`【通话未播结果】${result.text}`, 500),
       }));
       if (!accepted) log("warn", "没能转交尚未播报的语音结果。");
     },
