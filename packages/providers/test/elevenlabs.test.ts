@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { globalAgent } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -124,7 +125,8 @@ test("ElevenLabs provider handles handshake, audio streaming, injects, delegatio
   const ws = MockWebSocket.instances[0];
   assert.match(ws.url, /agent_id=agent_test_123/);
   assert.equal(new URL(ws.url).searchParams.get("token"), "fixture");
-  assert.equal(ws.options, undefined);
+  assert.deepEqual(Object.keys(ws.options as object), ["agent"]);
+  assert.equal((ws.options as { agent: unknown }).agent, globalAgent);
 
   ws.open();
   assert.equal(ws.sent[0].type, "conversation_initiation_client_data");

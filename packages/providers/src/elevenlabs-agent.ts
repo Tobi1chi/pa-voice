@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { globalAgent } from "node:https";
 import { WebSocket } from "ws";
 import type {
   ContextUpdate, HistoryTurn, VoiceConnectOptions, VoiceProvider, VoiceProviderSession,
@@ -119,7 +120,7 @@ async function openSession(
     target = new URL(signedUrl);
   }
   signal?.throwIfAborted();
-  const ws = new WebSocketImpl(target.toString());
+  const ws = new WebSocketImpl(target.toString(), target.protocol === "wss:" ? { agent: globalAgent } : {}); // ws 默认不走代理，全局 agent 会
 
   const connected = Promise.withResolvers<VoiceProviderSession>();
   const closed = Promise.withResolvers<void>();

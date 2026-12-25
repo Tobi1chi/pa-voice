@@ -1,5 +1,6 @@
 import { fail as invariantFailure } from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { globalAgent } from "node:https";
 import { WebSocket } from "ws";
 import {
   defaultConfig,
@@ -518,7 +519,10 @@ export function createElevenLabsTtsAdapter(options: {
       const target = dialogue
         ? `${base}/v1/text-to-dialogue/stream-input?${query}`
         : `${base}/v1/text-to-speech/${encodeURIComponent(voiceId)}/stream-input?${query}`;
-      const ws = new WebSocketImpl(target, { headers: { "xi-api-key": apiKey } });
+      const ws = new WebSocketImpl(target, {
+        headers: { "xi-api-key": apiKey },
+        ...(target.startsWith("wss:") ? { agent: globalAgent } : {}), // ws 默认不走代理，全局 agent 会
+      });
 
       let isOpen = false;
       let finished = false;
